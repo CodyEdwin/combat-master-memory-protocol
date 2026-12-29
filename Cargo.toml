@@ -1,0 +1,19 @@
+[package]
+name = "cmread"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only external memory inspection toolkit and protocol for Combat Master (Unity 6.3 IL2CPP, Linux x64)"
+license = "MIT"
+
+[lib]
+name = "cmread"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cmread"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
