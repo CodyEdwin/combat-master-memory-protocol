@@ -113,6 +113,12 @@ impl MaterialFactory {
     /// # Safety
     /// Main thread only.
     pub unsafe fn create_materials(&mut self) -> Option<[*mut c_void; 2]> {
+        // Release roots from previous match's materials before building new ones.
+        for h in self.handles.drain(..) {
+            if !h.is_null() {
+                (self.api.gchandle_free)(h);
+            }
+        }
         let shader = self.find_supported_shader()?;
         let shader_handle = (self.api.gchandle_new)(shader, 0);
         if shader_handle.is_null() {

@@ -18,6 +18,7 @@
 //! All Unity managed calls in this module must run on the Unity main thread;
 //! `hook` routes a per-frame `Update` into `on_frame`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -64,16 +65,27 @@ fn bounds_samples(center: [f32; 3], extents: [f32; 3]) -> [[f32; 3]; 5] {
     ]
 }
 
-/// Debounce one renderer: flips to in-sight only after two consecutive
-/// unobstructed samples; an obstructed sample hides the part immediately.
-fn stable_visibility_step(entry: &mut (bool, u8), raw: bool) -> bool {
-    if entry.0 == raw {
-        entry.1 = (entry.1 + 1).min(4);
+/// Debounce one renderer with hysteresis: a colour only flips after two
+/// consecutive samples agree on the new visibility state. `entry.0` is the
+/// stable "in sight" state, `entry.1` is a signed raw streak (positive = clear,
+/// negative = blocked).
+fn stable_visibility_step(entry: &mut (bool, i8), raw: bool) -> bool {
+    if raw {
+        entry.1 = if entry.1 > 0 { (entry.1 + 1).min(4) } else { 1 };
+        if entry.1 >= 2 {
+            entry.0 = true;
+        }
     } else {
-        entry.0 = raw;
-        entry.1 = 1;
+        entry.1 = if entry.1 < 0 {
+            (entry.1 - 1).max(-4)
+        } else {
+            -1
+        };
+        if entry.1 <= -2 {
+            entry.0 = false;
+        }
     }
-    entry.0 && entry.1 >= 2
+    entry.0
 }
 
 /// UnityEngine.Object::m_CachedPtr != 0 means the native object is still alive.
@@ -134,7 +146,11 @@ pub struct Chams {
     comp_get_game_object: *mut c_void,
     go_get_layer: *mut c_void,
     transform_get_position: *mut c_void,
-    all_renderers: Vec<(*mut c_void, *mut c_void)>,
+    /// Renderer wrappers from the last `FindObjectsOfTypeAll` snapshot, kept
+    /// alive by rooting the managed array (`renderers_array_handle`).
+    all_renderers: Vec<*mut c_void>,
+    renderers_array_handle: *mut c_void,
+    old_renderers_array_handle: *mut c_void,
     actor_renderers: HashMap<usize, Vec<*mut c_void>>,
     player_sig: Vec<usize>,
     last_map_tick: u64,
@@ -153,11 +169,12 @@ pub struct Chams {
 
     /// Renderer pointer -> material last assigned.
     applied_renderers: HashMap<usize, *mut c_void>,
-    /// Renderer pointer -> original sharedMaterials slots, saved before the
-    /// first overwrite so dead players/leftover parts can be restored.
-    original_materials: HashMap<usize, Vec<*mut c_void>>,
-    /// Per-player visibility debounce: (last raw value, stable samples).
-    visibility_state: HashMap<usize, (bool, u8)>,
+    /// Renderer pointer -> (original sharedMaterials slots, GC handles keeping
+    /// those original Material wrappers alive), saved before the first overwrite
+    /// so dead players/leftover parts can be restored safely.
+    original_materials: HashMap<usize, (Vec<*mut c_void>, Vec<*mut c_void>)>,
+    /// Per-renderer visibility debounce: (stable visible, signed raw streak).
+    visibility_state: HashMap<usize, (bool, i8)>,
     last_reapply_tick: u64,
     ticks: u64,
     last_summary: String,
@@ -274,6 +291,8 @@ impl Chams {
             go_get_layer,
             transform_get_position,
             all_renderers: Vec::new(),
+            renderers_array_handle: std::ptr::null_mut(),
+            old_renderers_array_handle: std::ptr::null_mut(),
             actor_renderers: HashMap::new(),
             player_sig: Vec::new(),
             last_map_tick: 0,
@@ -367,15 +386,26 @@ impl Chams {
                 let len = *((arr as *const u8).add(0x18) as *const i32);
                 if len > 0 && len <= 64 {
                     let key = renderer as usize;
-                    self.original_materials.entry(key).or_insert_with(|| {
+                    if let Entry::Vacant(e) = self.original_materials.entry(key) {
+                        // Root each original Material wrapper while we store its
+                        // raw pointer; the array we are about to mutate cannot be
+                        // used as the root itself.
                         let mut orig = Vec::with_capacity(len as usize);
+                        let mut handles = Vec::new();
                         for i in 0..len as usize {
-                            orig.push(
-                                *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void),
-                            );
+                            let p = *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
+                            if !p.is_null() {
+                                let h = (self.api.gchandle_new)(p, 0);
+                                if !h.is_null() {
+                                    handles.push(h);
+                                    orig.push(p);
+                                    continue;
+                                }
+                            }
+                            orig.push(std::ptr::null_mut());
                         }
-                        orig
-                    });
+                        e.insert((orig, handles));
+                    }
                     for i in 0..len as usize {
                         *((arr as *mut u8).add(0x20 + i * 8) as *mut *mut c_void) = mat;
                     }
@@ -391,26 +421,37 @@ impl Chams {
         let _ = self.invoke1(self.set_shared_material, renderer, mat);
     }
 
+    unsafe fn free_gc_handles(&self, handles: &[*mut c_void]) {
+        for &h in handles {
+            if !h.is_null() {
+                (self.api.gchandle_free)(h);
+            }
+        }
+    }
+
     /// Put a renderer's original shared materials back (when its owner dies or
     /// is no longer mapped) and forget it from the colouring state.
     unsafe fn restore_material(&mut self, renderer: *mut c_void) {
         let key = renderer as usize;
         self.applied_renderers.remove(&key);
-        let Some(originals) = self.original_materials.remove(&key) else {
+        let Some((originals, handles)) = self.original_materials.remove(&key) else {
             return;
         };
         if !is_alive(renderer)
             || self.get_shared_materials.is_null()
             || self.set_shared_materials.is_null()
         {
+            self.free_gc_handles(&handles);
             return;
         }
         let arr = self.invoke0(self.get_shared_materials, renderer);
         if arr.is_null() {
+            self.free_gc_handles(&handles);
             return;
         }
         let len = *((arr as *const u8).add(0x18) as *const i32);
         if !(1..=64).contains(&len) {
+            self.free_gc_handles(&handles);
             return;
         }
         let mut changed = false;
@@ -431,6 +472,7 @@ impl Chams {
         if changed {
             let _ = self.invoke1(self.set_shared_materials, renderer, arr);
         }
+        self.free_gc_handles(&handles);
     }
 
     /// Restore every renderer that still carries a CHAMS material.
@@ -532,11 +574,13 @@ impl Chams {
         *(statics.add(OFF_PLAYER_STATIC_MYPLAYER) as *const *mut c_void)
     }
 
-    /// Snapshot all loaded Renderer components and cache their transforms.
+    /// Snapshot all loaded Renderer components on actor layers. The returned
+    /// managed `Renderer[]` is GC-rooted so its wrapper pointers stay valid
+    /// until the next refresh; the previous array stays rooted until mapping
+    /// restores any stale renderers and finishes (`map_actor_renderers`).
     /// The visible third-person character/weapon meshes are NOT children of
     /// PlayerRoot's GameObject, so they are discovered from the scene instead.
     unsafe fn refresh_scene_renderers(&mut self) {
-        self.all_renderers.clear();
         let mut params = [self.renderer_type];
         let (arr, exc) =
             self.api
@@ -552,6 +596,12 @@ impl Chams {
         if !(0..=50_000).contains(&len) {
             return;
         }
+        let new_handle = (self.api.gchandle_new)(arr, 0);
+        if new_handle.is_null() {
+            log_once("root-renderers-arr", "failed to root Renderer[] array");
+            return;
+        }
+        let mut new_renderers = Vec::new();
         for i in 0..len as usize {
             let r = *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
             if r.is_null() || !is_alive(r) {
@@ -559,7 +609,7 @@ impl Chams {
             }
             // Only live character/actor layers (see `is_actor_layer`). World
             // geometry is on Default (0) and would otherwise fill the screen
-            // when near a player; dead ragdolls (15) are excluded too.
+            // when near a player.
             let go = self.invoke0(self.comp_get_game_object, r);
             if go.is_null() {
                 continue;
@@ -572,11 +622,14 @@ impl Chams {
             if !is_actor_layer(layer) {
                 continue;
             }
-            let tr = self.invoke0(self.comp_get_transform, r);
-            if !tr.is_null() {
-                self.all_renderers.push((r, tr));
-            }
+            new_renderers.push(r);
         }
+        if !self.old_renderers_array_handle.is_null() {
+            (self.api.gchandle_free)(self.old_renderers_array_handle);
+        }
+        self.old_renderers_array_handle = self.renderers_array_handle;
+        self.renderers_array_handle = new_handle;
+        self.all_renderers = new_renderers;
     }
 
     /// Map visible renderer objects to PlayerRoots by world position. A
@@ -585,17 +638,23 @@ impl Chams {
     /// so their corpse stays theirs). Only renderers owned by a live player are
     /// returned for colouring; anything owned by a dead player is ignored.
     unsafe fn map_actor_renderers(&mut self, players: &[*mut c_void]) {
-        self.actor_renderers.clear();
-        if self.all_renderers.is_empty() {
-            self.refresh_scene_renderers();
-        }
         let mut positions: Vec<Option<[f32; 3]>> = Vec::with_capacity(players.len());
         let mut alive: Vec<bool> = Vec::with_capacity(players.len());
         for &p in players {
             positions.push(self.player_position(p));
             alive.push(self.player_alive(p));
         }
-        for &(r, tr) in &self.all_renderers {
+        let current_set: HashSet<usize> = self.all_renderers.iter().map(|&r| r as usize).collect();
+        let mut new_map: HashMap<usize, Vec<*mut c_void>> = HashMap::new();
+        let mut mapped_new: HashSet<usize> = HashSet::new();
+        for &r in &self.all_renderers {
+            if !is_alive(r) {
+                continue;
+            }
+            let tr = self.invoke0(self.comp_get_transform, r);
+            if tr.is_null() {
+                continue;
+            }
             let pb = self.invoke0(self.transform_get_position, tr);
             if pb.is_null() {
                 continue;
@@ -637,26 +696,44 @@ impl Chams {
             if let Some(i) = best {
                 // Dead players' bodies/ragdolls are never coloured.
                 if alive[i] {
-                    self.actor_renderers
-                        .entry(players[i] as usize)
-                        .or_default()
-                        .push(r);
+                    new_map.entry(players[i] as usize).or_default().push(r);
+                    mapped_new.insert(r as usize);
                 }
             }
         }
-        // Anything previously coloured that dropped out of the mapping gets
-        // its original materials back.
-        let mapped: HashSet<usize> = self
-            .actor_renderers
-            .values()
-            .flatten()
-            .map(|r| *r as usize)
+        // Preserve previously mapped renderers for owners that are still alive
+        // if a transient position glitch omitted them from this snapshot; this
+        // prevents whole-player CHAMS from disappearing during remaps. Dead or
+        // removed owners get their original materials back.
+        let old_map = std::mem::take(&mut self.actor_renderers);
+        let alive_by_player: HashMap<usize, bool> = players
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (*p as usize, alive[i]))
             .collect();
+        for (owner, old_renderers) in old_map {
+            let owner_alive = alive_by_player.get(&owner).copied().unwrap_or(false);
+            for r in old_renderers {
+                let key = r as usize;
+                if mapped_new.contains(&key) {
+                    continue;
+                }
+                if owner_alive && current_set.contains(&key) && is_alive(r) {
+                    new_map.entry(owner).or_default().push(r);
+                    mapped_new.insert(key);
+                } else {
+                    self.restore_material(r);
+                }
+            }
+        }
+        self.actor_renderers = new_map;
+        // Anything previously coloured that is no longer mapped (dead owner,
+        // destroyed renderer, despawned actor) gets its original materials back.
         let stale: Vec<usize> = self
             .original_materials
             .keys()
             .copied()
-            .filter(|k| !mapped.contains(k))
+            .filter(|k| !mapped_new.contains(k))
             .collect();
         for k in stale {
             self.restore_material(k as *mut c_void);
@@ -679,6 +756,11 @@ impl Chams {
             self.all_renderers.len(),
             counts.join(" ")
         ));
+        // Old snapshot is no longer needed once stale renderers are restored.
+        if !self.old_renderers_array_handle.is_null() {
+            (self.api.gchandle_free)(self.old_renderers_array_handle);
+            self.old_renderers_array_handle = std::ptr::null_mut();
+        }
     }
 
     /// World position of the local camera (CameraController._targetPos @0x1F0).
@@ -762,7 +844,7 @@ impl Chams {
         let entry = self
             .visibility_state
             .entry(renderer_key)
-            .or_insert((raw, 0));
+            .or_insert((false, 0));
         stable_visibility_step(entry, raw)
     }
 
@@ -830,8 +912,8 @@ impl Chams {
             if !self.last_summary.is_empty() {
                 log_line("players gone: clearing CHAMS state");
                 self.last_summary.clear();
-                self.restore_all_colored();
             }
+            self.restore_all_colored();
             self.match_active = false;
             self.applied_renderers.clear();
             self.original_materials.clear();
@@ -839,6 +921,14 @@ impl Chams {
             self.actor_renderers.clear();
             self.player_sig.clear();
             self.all_renderers.clear();
+            if !self.renderers_array_handle.is_null() {
+                (self.api.gchandle_free)(self.renderers_array_handle);
+                self.renderers_array_handle = std::ptr::null_mut();
+            }
+            if !self.old_renderers_array_handle.is_null() {
+                (self.api.gchandle_free)(self.old_renderers_array_handle);
+                self.old_renderers_array_handle = std::ptr::null_mut();
+            }
             self.last_reapply_tick = 0;
             self.last_map_tick = 0;
             return;
@@ -1052,13 +1142,15 @@ mod tests {
     }
 
     #[test]
-    fn debounce_requires_two_in_sight_samples_but_hides_immediately() {
+    fn debounce_requires_two_agreeing_samples_in_both_directions() {
         let mut state = (false, 0);
         assert!(!stable_visibility_step(&mut state, false));
         // First clear sample: still occluded (red), second: in sight (green).
         assert!(!stable_visibility_step(&mut state, true));
         assert!(stable_visibility_step(&mut state, true));
-        // One blocked sample flips straight back to occluded (red).
+        // One blocked sample does not flip back yet (reduces flicker).
+        assert!(stable_visibility_step(&mut state, false));
+        // Two consecutive blocked samples flip to occluded (red).
         assert!(!stable_visibility_step(&mut state, false));
         assert!(!stable_visibility_step(&mut state, true));
         assert!(stable_visibility_step(&mut state, true));

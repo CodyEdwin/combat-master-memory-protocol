@@ -17,6 +17,7 @@ const GA_CLASS_GET_NAME_RVA: usize = 0x35df340;
 const GA_CLASS_GET_PARENT_RVA: usize = 0x35df360;
 const GA_CLASS_GET_TYPE_RVA: usize = 0x35df430;
 const GA_GCHANDLE_NEW_RVA: usize = 0x35dfc70;
+const GA_GCHANDLE_FREE_RVA: usize = 0x35dfd40;
 const GA_DOMAIN_GET_RVA: usize = 0x35df770;
 const GA_DOMAIN_GET_ASSEMBLIES_RVA: usize = 0x35df790;
 const GA_OBJECT_NEW_RVA: usize = 0x35dfff0;
@@ -39,6 +40,7 @@ const IDX_CLASS_GET_TYPE: usize = 63;
 const IDX_DOMAIN_GET: usize = 75;
 const IDX_DOMAIN_GET_ASSEMBLIES: usize = 77;
 const IDX_GCHANDLE_NEW: usize = 120;
+const IDX_GCHANDLE_FREE: usize = 123;
 const IDX_OBJECT_NEW: usize = 158;
 const IDX_RUNTIME_INVOKE: usize = 168;
 const IDX_STRING_NEW: usize = 176;
@@ -64,6 +66,7 @@ pub const API_CHECKS: &[(usize, usize)] = &[
     (IDX_DOMAIN_GET, GA_DOMAIN_GET_RVA),
     (IDX_DOMAIN_GET_ASSEMBLIES, GA_DOMAIN_GET_ASSEMBLIES_RVA),
     (IDX_GCHANDLE_NEW, GA_GCHANDLE_NEW_RVA),
+    (IDX_GCHANDLE_FREE, GA_GCHANDLE_FREE_RVA),
     (IDX_OBJECT_NEW, GA_OBJECT_NEW_RVA),
     (IDX_RUNTIME_INVOKE, GA_RUNTIME_INVOKE_RVA),
     (IDX_STRING_NEW, GA_STRING_NEW_RVA),
@@ -101,6 +104,7 @@ type FnClassGetByName = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) 
 /// `Il2CppGCHandle` is a pointer-sized tagged handle (low bit marks weak refs).
 /// The `pinned` flag is passed as an integer so the upper register bits are zero.
 type FnGcHandleNew = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
+type FnGcHandleFree = unsafe extern "C" fn(*mut c_void);
 type FnRuntimeInvoke = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
@@ -124,6 +128,7 @@ pub struct Api {
     pub class_get_type: FnOneArg,
     pub type_get_object: FnOneArg,
     pub gchandle_new: FnGcHandleNew,
+    pub gchandle_free: FnGcHandleFree,
     pub object_new: FnOneArg,
     pub string_new: FnStringNew,
     pub runtime_invoke: FnRuntimeInvoke,
@@ -167,6 +172,7 @@ impl Api {
             class_get_type: slot_fn(slot(IDX_CLASS_GET_TYPE)),
             type_get_object: slot_fn(slot(IDX_TYPE_GET_OBJECT)),
             gchandle_new: slot_fn(slot(IDX_GCHANDLE_NEW)),
+            gchandle_free: slot_fn(slot(IDX_GCHANDLE_FREE)),
             object_new: slot_fn(slot(IDX_OBJECT_NEW)),
             string_new: slot_fn(slot(IDX_STRING_NEW)),
             runtime_invoke: slot_fn(slot(IDX_RUNTIME_INVOKE)),
@@ -416,7 +422,7 @@ mod tests {
     #[test]
     fn api_checks_cover_key_slots() {
         let has = |slot: usize| API_CHECKS.iter().any(|&(i, _)| i == slot);
-        for slot in [0, 36, 63, 75, 77, 120, 158, 168, 176, 183, 195] {
+        for slot in [0, 36, 63, 75, 77, 120, 123, 158, 168, 176, 183, 195] {
             assert!(has(slot), "missing check for slot {slot}");
         }
     }

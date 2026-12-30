@@ -62,7 +62,8 @@ the second pointer) and from disassembling each wrapper target.
 | 63 | `il2cpp_class_get_type` | `0x35df430` | `&klass->byval_arg` (`lea rax,[rdi+0x20]`) |
 | 75 | `il2cpp_domain_get` | `0x35df770` | |
 | 77 | `il2cpp_domain_get_assemblies` | `0x35df790` | returned 160 images live |
-| 120 | `il2cpp_gchandle_new` | `0x35dfc70` | strong GC roots for materials + Renderer `Type` |
+| 120 | `il2cpp_gchandle_new` | `0x35dfc70` | strong GC roots for materials, `Renderer[]`, originals, `Type` |
+| 123 | `il2cpp_gchandle_free` | `0x35dfd40` | releases temporary roots |
 | 158 | `il2cpp_object_new` | `0x35dfff0` | allocates the Material wrapper |
 | 168 | `il2cpp_runtime_invoke` | `0x35e00b0` | `(method, obj, params, exc)` |
 | 176 | `il2cpp_string_new` | `0x35e0120` | managed strings / property names |
@@ -76,9 +77,10 @@ table. Every slot in `API_CHECKS` is verified before use.
 
 Slot 120 (`0x35dfc70`) jumps to `0x35d7df0`, which maps `pinned` to handle type
 `2`/`3` and calls the GCHandle table allocator at `0x35d7e00`; `Il2CppGCHandle` is a
-pointer-sized tagged handle returned in `RAX`, not a 32-bit index. The helper keeps
-the returned strong handles alive for the process lifetime to root the per-match
-Material objects and the Renderer `System.Type` (see §4).
+pointer-sized tagged handle returned in `RAX`, not a 32-bit index. Slot 123
+(`0x35dfd40`) frees such a handle. The helper uses these strong roots for the
+per-match Material objects, the `Renderer[]` snapshot, saved original materials, and
+the Renderer `System.Type` (see §4/§5).
 
 ### 2. Main-thread execution
 
@@ -145,11 +147,18 @@ the GC does not scan, and the managed `sharedMaterials` arrays do **not** keep a
 runtime-created Material wrapper alive on their own. Runtime-created materials are
 therefore rooted with strong `il2cpp_gchandle_new(obj, false)` handles (slot 120),
 and the Renderer `System.Type` is rooted once at resolve. The two colour materials
-are rebuilt on the first tick of every match (inside the match scene) and rooted for
-that match. Rebuilding at match start is required: a material built with
-`Shader.Find` while sitting in the menu did not survive the menu→match scene
-transition — renderers fell back to Unity's magenta error shader even though the
-managed material object was still alive and rooted.
+are rebuilt on the first tick of every match (inside the match scene), rooted for
+that match, and the previous match's material handles are released with
+`il2cpp_gchandle_free` (slot 123). Rebuilding at match start is required: a material
+built with `Shader.Find` while sitting in the menu did not survive the menu→match
+scene transition — renderers fell back to Unity's magenta error shader even though
+the managed material object was still alive and rooted.
+
+Other managed wrappers are rooted too: the `Renderer[]` returned by
+`Resources.FindObjectsOfTypeAll` is rooted until the next snapshot, and every saved
+original Material wrapper is rooted while its renderer carries a CHAMS material.
+Without those roots a GC cycle during a mapping refresh could finalize the cached
+wrappers, making the mapping drop to zero and the helper restore/disable all CHAMS.
 
 ### 5. Player → renderers
 
@@ -181,7 +190,11 @@ managed material object was still alive and rooted.
    to it and skipped, never to a nearby enemy. Renderers owned by dead players are
    dropped from the mapping. The mapping is rebuilt when the player list changes,
    every 300 ticks, or every 60 ticks while a spawned live player has fewer than 5
-   mapped parts (e.g. right after respawning or swapping weapons). Destroyed objects
+   mapped parts (e.g. right after respawning or swapping weapons). A remap preserves
+   previously mapped renderers for owners that are still alive if a transient
+   position glitch omits them from the new snapshot, so CHAMS does not vanish during
+   remaps; renderers of dead/removed owners are restored. The previous `Renderer[]`
+   snapshot stays rooted until this restore/merge step finishes. Destroyed objects
    (`m_CachedPtr == 0`) are skipped when snapshotting and when applying materials.
 6. Apply the part material by replacing **every** slot of
    `Renderer.sharedMaterials` (falling back to `sharedMaterial`). Character meshes
@@ -210,8 +223,9 @@ through-wall material. If bounds are unusable the helper falls back to a single 
 1 m above the renderer transform.
 
 Each renderer is re-evaluated every 10 ticks (spread across ticks so the cost is
-amortised). Visibility is debounced per renderer: two consecutive clear samples are
-needed to turn green, while one blocked sample turns it red immediately.
+amortised). Visibility is debounced per renderer with hysteresis: two consecutive
+agreeing samples are needed to flip either way (two clear samples turn it green, two
+blocked samples turn it red), which prevents edge/cover flicker.
 
 The raycast mask must exclude player/actor layers or the ray hits the target's own
 colliders. `CombatMaster.LayerMasks` fields are compile-time constants (`static_fields`
@@ -281,7 +295,7 @@ Restart the game to remove the helper; no game files are modified.
 Validated live on `2026-12-29/30` against Combat Master `6000.3.29f1` on display
 `:0`:
 
-- **Bootstrap/API:** table signature validated (all 16 checked slots), 160 managed
+- **Bootstrap/API:** table signature validated (all 17 checked slots), 160 managed
   images, `Shader.Find("Hidden/Internal-Colored") -> supported=true`; material
   read-backs: red `(1.00,0.08,0.08,1.00)`, green `(0.00,1.00,0.00,1.00)`,
   state `_ZTest=8 _ZWrite=0 _Cull=0 _SrcBlend=1 _DstBlend=0 queue=4000`.
@@ -299,6 +313,12 @@ Validated live on `2026-12-29/30` against Combat Master `6000.3.29f1` on display
   stayed uncoloured.
 - **Dead players:** health-0 players show as `D` in `apply pass`; their renderers
   are left/restored to original materials (corpses and death camera stayed clean).
+- **Mapping stability (PID `15762`):** with the `Renderer[]`, original-material and
+  per-match material GC roots in place (`il2cpp_gchandle_new`/`free`), repeated
+  remaps kept stable renderer counts (e.g.
+  `mapped renderers: scene=1118 players=[0:0 1:292 2:139 3:0 4:0 5:144]`) instead
+  of dropping to zero; visibility transitions are gradual under the two-sample
+  hysteresis (e.g. `1:G267/R16` → `1:G151/R141` → `1:G95/R197`).
 
 ## Issues found and fixed during development
 
@@ -328,6 +348,13 @@ Validated live on `2026-12-29/30` against Combat Master `6000.3.29f1` on display
   only weapons coloured; keeping it and filtering dead owners by
   `PlayerHealth._lastKnowHealth == 0`, plus restoring original materials on death,
   gives live-body CHAMS without painting corpses;
+- cached managed `Renderer`/`Transform` wrapper pointers in Rust state were not
+  GC-rooted; a GC during a remap could invalidate them, drop the whole mapping and
+  restore/disable all CHAMS — root the `Renderer[]` snapshot and saved original
+  Material wrappers, fetch transforms transiently, and keep the previous snapshot
+  alive through the remap merge;
+- visibility could flicker green/red at cover edges with immediate-red debounce —
+  require two consecutive agreeing samples in both directions;
 - default raycast mask hit the target's own colliders — whitelist world layers from
   `LayerToName`;
 - per-player visibility made the whole model one colour — visibility is now evaluated
