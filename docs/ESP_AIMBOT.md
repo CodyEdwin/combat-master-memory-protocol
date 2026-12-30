@@ -54,7 +54,10 @@ window has an empty XShape input region so it stays click-through.
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, scaled by `_lastKnowHealth`), head marker
 (yellow) and a tracer line from screen centre. Local player and dead players
-(`_lastKnowHealth <= 0`) are skipped. The local player is identified from
+(`_lastKnowHealth <= 0`) are skipped, and when the local player is dead/respawning
+(death camera, whose `CameraController` transform is not the rendered camera) or
+the camera position is zero/unspawned, drawing and aimbot are suppressed so no
+bogus boxes appear over the death screen. The local player is identified from
 `PlayerRoot.MyPlayer` or the `IsOwner` byte at `PlayerRoot+0x108`; it may sit at
 `(0,0,0)` while spawning, so it is kept for camera/ADS reads and only excluded
 from drawing/targeting. A debug snapshot is logged every 60 frames with camera,

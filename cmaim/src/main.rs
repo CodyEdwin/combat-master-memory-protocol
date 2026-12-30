@@ -458,11 +458,17 @@ fn main() {
                 continue;
             }
         };
+        let local_alive = players
+            .iter()
+            .find(|p| p.is_local)
+            .map(|p| p.hp > 0)
+            .unwrap_or(false);
+        let cam_valid = cam.pos.x.abs() > 0.05 || cam.pos.z.abs() > 0.05;
         unsafe {
             overlay.clear();
-        }
-        draw_esp(&mut overlay, &cam, &players);
-        unsafe {
+            if local_alive && cam_valid {
+                draw_esp(&mut overlay, &cam, &players);
+            }
             overlay.flush();
         }
         let debug_state = exists("/tmp/cmaim_state_on");
@@ -497,7 +503,7 @@ fn main() {
             }
             let _ = fs::write("/tmp/cmaim_state.txt", state);
         }
-        if exists("/tmp/cmaim_aim") && input.is_some() {
+        if local_alive && cam_valid && exists("/tmp/cmaim_aim") && input.is_some() {
             aim_step(&cam, &players, &mut input);
         }
         if debug_state && frame % 180 == 0 {
