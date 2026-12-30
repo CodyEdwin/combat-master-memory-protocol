@@ -6,10 +6,16 @@ use cmoverlay::projection::{Camera, Vec3};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AimCandidate {
+    /// Stable player identity (PlayerRoot address) used to keep a target lock.
+    pub id: u64,
     pub aim: Vec3,
     pub alive: bool,
     pub is_local: bool,
 }
+
+/// Another candidate must be at least this many degrees closer to the
+/// crosshair before the aimbot abandons its currently locked target.
+pub const SWITCH_MARGIN_DEG: f32 = 4.0;
 
 /// Only engage while aiming down sights.
 pub fn should_engage(ads_percent: f32, min_ads: f32) -> bool {
@@ -30,6 +36,52 @@ pub fn select_target(cam: &Camera, candidates: &[AimCandidate], fov_deg: f32) ->
         }
     }
     best.map(|(i, _)| i)
+}
+
+/// Pick a target with hysteresis: keep `locked_id` while it is alive and
+/// inside the FOV, unless another candidate is closer by at least
+/// `switch_margin_deg`. This prevents mid-snap target switching between two
+/// nearby enemies.
+pub fn select_target_locked(
+    cam: &Camera,
+    candidates: &[AimCandidate],
+    fov_deg: f32,
+    locked_id: Option<u64>,
+    switch_margin_deg: f32,
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    let mut locked: Option<usize> = None;
+    for (i, c) in candidates.iter().enumerate() {
+        if c.is_local || !c.alive {
+            continue;
+        }
+        let ang = cam.angle_deg(c.aim);
+        if ang > fov_deg {
+            continue;
+        }
+        if locked_id == Some(c.id) {
+            locked = Some(i);
+        }
+        if best.map(|(_, b)| ang < b).unwrap_or(true) {
+            best = Some((i, ang));
+        }
+    }
+    match (locked, best) {
+        (Some(li), Some((bi, ba))) => {
+            if bi != li {
+                let la = cam.angle_deg(candidates[li].aim);
+                if ba + switch_margin_deg.max(0.0) < la {
+                    Some(bi)
+                } else {
+                    Some(li)
+                }
+            } else {
+                Some(li)
+            }
+        }
+        (None, b) => b.map(|(i, _)| i),
+        (Some(li), None) => Some(li),
+    }
 }
 
 fn wrap_deg(d: f32) -> f32 {
@@ -96,16 +148,19 @@ mod tests {
         let c = cam(0.0); // looking +Z
         let cands = [
             AimCandidate {
+                id: 1,
                 aim: Vec3::new(10.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             }, // 45deg
             AimCandidate {
+                id: 2,
                 aim: Vec3::new(1.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             }, // ~5.7deg
             AimCandidate {
+                id: 3,
                 aim: Vec3::new(-2.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
@@ -120,27 +175,97 @@ mod tests {
         let c = cam(0.0);
         let cands = [
             AimCandidate {
+                id: 4,
                 aim: Vec3::new(0.0, 0.0, 10.0),
                 alive: true,
                 is_local: true,
             },
             AimCandidate {
+                id: 5,
                 aim: Vec3::new(0.0, 0.0, 9.0),
                 alive: false,
                 is_local: false,
             },
             AimCandidate {
+                id: 6,
                 aim: Vec3::new(0.0, 0.0, -10.0),
                 alive: true,
                 is_local: false,
             },
             AimCandidate {
+                id: 7,
                 aim: Vec3::new(1.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             },
         ];
         assert_eq!(select_target(&c, &cands, 45.0), Some(3));
+    }
+
+    #[test]
+    fn keeps_locked_target_until_margin_or_death() {
+        let c = cam(0.0);
+        let cands = [
+            AimCandidate {
+                id: 10,
+                aim: Vec3::new(1.7, 0.0, 10.0), // ~9.6 deg
+                alive: true,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 20,
+                aim: Vec3::new(0.5, 0.0, 10.0), // ~2.9 deg, closer to crosshair
+                alive: true,
+                is_local: false,
+            },
+        ];
+        // Without lock, picks the closer candidate (id 20).
+        assert_eq!(select_target(&c, &cands, 25.0), Some(1));
+        // With lock on id 10, stays on it if the alternative is only slightly closer.
+        let cands_close = [
+            AimCandidate {
+                id: 10,
+                aim: Vec3::new(1.0, 0.0, 10.0), // ~5.7 deg
+                alive: true,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 20,
+                aim: Vec3::new(0.7, 0.0, 10.0), // ~4 deg, only ~1.7 deg closer
+                alive: true,
+                is_local: false,
+            },
+        ];
+        assert_eq!(
+            select_target_locked(&c, &cands_close, 25.0, Some(10), SWITCH_MARGIN_DEG),
+            Some(0)
+        );
+        // Switches when the other candidate is > margin closer.
+        let cands_far = [
+            AimCandidate {
+                id: 10,
+                aim: Vec3::new(4.0, 0.0, 10.0), // ~21.8 deg
+                alive: true,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 20,
+                aim: Vec3::new(0.5, 0.0, 10.0), // ~2.9 deg
+                alive: true,
+                is_local: false,
+            },
+        ];
+        assert_eq!(
+            select_target_locked(&c, &cands_far, 25.0, Some(10), SWITCH_MARGIN_DEG),
+            Some(1)
+        );
+        // Dead locked target is dropped.
+        let mut dead = cands_far;
+        dead[0].alive = false;
+        assert_eq!(
+            select_target_locked(&c, &dead, 25.0, Some(10), SWITCH_MARGIN_DEG),
+            Some(1)
+        );
     }
 
     #[test]

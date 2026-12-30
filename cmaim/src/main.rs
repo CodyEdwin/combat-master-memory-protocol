@@ -45,7 +45,10 @@ const COL_ENEMY: u32 = 0xFF4040;
 const COL_TEAM: u32 = 0x40A0FF;
 const COL_HEALTH: u32 = 0x40FF40;
 const COL_HEAD: u32 = 0xFFFF40;
-const COL_TRACER: u32 = 0xFFFFFF;
+/// Consecutive frames with game ADS active while the physical right mouse button
+/// is up before a synthetic release clears the stuck ADS state (~1 s; longer
+/// than the normal ADS exit animation so we never fight a real release).
+const ADS_STUCK_TICKS: u32 = 55;
 
 const RADAR_X: i32 = 20;
 const RADAR_Y: i32 = 20;
@@ -446,13 +449,6 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
                 COL_HEAD,
                 true,
             );
-            overlay.draw_line(
-                (cam.width * 0.5) as i32,
-                (cam.height * 0.5) as i32,
-                feet_p.x as i32,
-                feet_p.y as i32,
-                COL_TRACER,
-            );
         }
     }
 }
@@ -509,7 +505,12 @@ fn draw_radar(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerT
     }
 }
 
-fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInput>) {
+fn aim_step(
+    cam: &Camera,
+    targets: &[PlayerTarget],
+    input: &mut Option<x11::XInput>,
+    locked: &mut Option<u64>,
+) {
     let local_ads = targets
         .iter()
         .find(|t| t.is_local)
@@ -517,6 +518,7 @@ fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInp
         .unwrap_or(0.0);
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
     if !aim::should_engage(local_ads, ads_min) {
+        *locked = None;
         return;
     }
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
@@ -525,14 +527,19 @@ fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInp
     let candidates: Vec<aim::AimCandidate> = targets
         .iter()
         .map(|t| aim::AimCandidate {
+            id: t.root,
             aim: t.aim,
             alive: t.hp > 0,
             is_local: t.is_local,
         })
         .collect();
-    let Some(idx) = aim::select_target(cam, &candidates, fov) else {
+    let Some(idx) =
+        aim::select_target_locked(cam, &candidates, fov, *locked, aim::SWITCH_MARGIN_DEG)
+    else {
+        *locked = None;
         return;
     };
+    *locked = Some(candidates[idx].id);
     let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
     if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
@@ -603,8 +610,12 @@ fn main() {
         eprintln!("cmaim: XTest input unavailable; aimbot disabled");
     }
     let mut frame: u64 = 0;
+    let mut aim_lock: Option<u64> = None;
+    let mut ads_stuck_ticks: u32 = 0;
     loop {
         if !exists("/tmp/cmaim_enabled") {
+            aim_lock = None;
+            ads_stuck_ticks = 0;
             unsafe {
                 overlay.clear();
                 overlay.flush();
@@ -623,6 +634,8 @@ fn main() {
         let cam = match game.camera() {
             Some(c) => c,
             None => {
+                aim_lock = None;
+                ads_stuck_ticks = 0;
                 unsafe {
                     overlay.clear();
                     overlay.flush();
@@ -681,8 +694,44 @@ fn main() {
             }
             let _ = fs::write("/tmp/cmaim_state.txt", state);
         }
-        if local_alive && cam_valid && !exists("/tmp/cmaim_aim_off") && input.is_some() {
-            aim_step(&cam, &players, &mut input);
+        if local_alive && cam_valid {
+            let local_ads = players
+                .iter()
+                .find(|p| p.is_local)
+                .map(|p| p.ads)
+                .unwrap_or(0.0);
+            let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
+            if local_ads >= ads_min {
+                if let Some(inp) = input.as_mut() {
+                    let button_down = unsafe { inp.right_button_down() };
+                    if button_down == Some(false) {
+                        ads_stuck_ticks += 1;
+                        if ads_stuck_ticks >= ADS_STUCK_TICKS {
+                            unsafe {
+                                inp.tap_right_button();
+                            }
+                            ads_stuck_ticks = 0;
+                            eprintln!("cmaim: cleared stuck ADS (right button released)");
+                        }
+                    } else {
+                        ads_stuck_ticks = 0;
+                    }
+                } else {
+                    ads_stuck_ticks = 0;
+                }
+            } else {
+                ads_stuck_ticks = 0;
+            }
+        } else {
+            ads_stuck_ticks = 0;
+        }
+        let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
+        if aim_enabled {
+            if input.is_some() {
+                aim_step(&cam, &players, &mut input, &mut aim_lock);
+            }
+        } else {
+            aim_lock = None;
         }
         if debug_state && frame % 180 == 0 {
             let local = players

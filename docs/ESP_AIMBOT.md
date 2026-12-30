@@ -58,8 +58,8 @@ window has an empty XShape input region so it stays click-through.
 | `/tmp/cm_players_state.txt` | written by `chams`: `player <root> <x> <y> <z> <local> <alive>` actual Transform positions |
 
 The overlay draws for every alive non-local player inside the camera frustum:
-enemy box (red), health bar (green, scaled by `_lastKnowHealth`), head marker
-(yellow) and a tracer line from screen centre. It also draws a **top-left radar**
+enemy box (red), health bar (green, scaled by `_lastKnowHealth`) and head marker
+(yellow). It also draws a **top-left radar**
 (`190x190` semi-transparent ARGB panel at `20,20`) rotated with camera yaw so
 "up" is where the player is looking: green dot is the local player at the centre,
 red squares are alive enemies around them up to `60 m` away (far enemies are
@@ -80,9 +80,19 @@ the alive enemy **closest to the crosshair** (smallest angle from the camera
 forward vector within `fov`) and moves the mouse toward the **centre of the chest**
 (`feet + 1.20 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
 `smooth` and `sens` (aims directly at the target yaw/pitch error, so it does not
-depend on FOV/screen resolution). The ESP box top / head marker still use the
-head point (`feet + 1.54 m`, `EYE_HEIGHT`), so the crosshair sits on the chest
-while the head marker is visibly above it.
+depend on FOV/screen resolution). Target selection is locked to the current
+target (`PlayerRoot` id) while it stays alive inside the FOV; it only switches
+to another enemy if that enemy is at least `4°` closer to the crosshair
+(`SWITCH_MARGIN_DEG`), preventing mid-snap target flipping. The lock resets when
+ADS is released, the target dies/leaves the FOV, or aimbot is disabled.
+The ESP box top / head marker still use the head point (`feet + 1.54 m`,
+`EYE_HEIGHT`), so the crosshair sits on the chest while the head marker is
+visibly above it. To fix the game occasionally leaving ADS engaged after the
+right button is released, `cmaim` queries the X11 pointer button mask and, when
+`_adsPercent` stays above the ADS threshold for ~1 s while right mouse is not
+physically held, synthesizes a short right-button tap (press + release) to
+exit ADS; the 1 s threshold is longer than the normal ADS exit animation so it
+does not fight a legitimate release.
 
 ## Projection assumptions
 
@@ -120,9 +130,9 @@ via IL2CPP (future work).
 
 ## Limitations
 
-- External overlay has no per-pixel occlusion, so boxes/tracers show through
-  walls (expected for ESP) and are drawn over the whole screen but only around
-  known player positions.
+- External overlay has no per-pixel occlusion, so boxes show through walls
+  (expected for ESP) and are drawn over the whole screen but only around known
+  player positions.
 - The external overlay depends on the injected `chams` helper to publish fresh
   camera and Transform positions; without it the fallback positions are stale and
   ESP/aim will drift.
@@ -146,7 +156,7 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   (`XGetVisualInfo` depth 32) and draws with XRender (`XRenderFillRectangle`),
   clearing previous-frame rectangles to alpha 0 with `PictOpSrc` (full alpha-0
   clear once at start). Live captures (`g3.png`) show the game scene through the
-  overlay with ESP rectangles/tracers on top (no black screen); the XShape input
+  overlay with ESP rectangles on top (no black screen); the XShape input
   region is empty so input is click-through.
 - **Projection/overlay alignment:** synchronized capture
   `/tmp/opencode/g3.ppm` + state `frame=2784` (`cam=(33.126,-3.223,-72.118)
@@ -155,11 +165,11 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   chams silhouette component `x=111..123 y=427..448` (center `(117,438)`,
   height 21 px); enemy `#9` projected `head=(822,374) feet=(822,417)` (center
   `(822,396)`, height 43 px) vs silhouette `x=813..836 y=372..417` (center
-  `(824,394)`, height 45 px). Screenshot `g3.png` shows the boxes/tracers sitting
+  `(824,394)`, height 45 px). Screenshot `g3.png` shows the boxes sitting
   directly on the red silhouettes.
 - **Death suppression:** on the death screen (respawn timer, local `hp=0`) a
-  synchronized capture (`g2.png`, state `frame=1755`) showed **no** ESP boxes or
-  tracers drawn although the chams helper still coloured an enemy silhouette; the
+  synchronized capture (`g2.png`, state `frame=1755`) showed **no** ESP boxes
+  drawn although the chams helper still coloured an enemy silhouette; the
   overlay clears and resumes only after respawn.
 - **ADS gate:** holding right mouse (`xdotool mousedown 3`) changed
   `local_ads=0.000 -> 1.000` and `fov=60.00 -> 40.04`; releasing reset to hip-fire
@@ -179,6 +189,9 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   `yaw=-57.58`, local alive) shows the top-left radar overlay: green local dot at
   centre, 3 alive enemies as red dots around it, dead players skipped, with the
   game scene visible through the translucent panel.
-- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 13 cmaim
-  (5 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
+- **Aim target lock:** unit-tested `select_target_locked`: a locked target is
+  kept unless a different enemy is at least `4°` closer to the crosshair, and
+  the lock drops when the target dies or leaves the FOV.
+- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 14 cmaim
+  (6 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
   the final workspace.
