@@ -18,6 +18,7 @@
 
 #![allow(dead_code, unused_imports)]
 
+mod aim;
 mod x11;
 
 use std::fs;
@@ -25,11 +26,12 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT};
+use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT, CAMERA_Y_OFFSET, EYE_HEIGHT, HEAD_TOP};
 use cmread::mem::{LiveMem, Memory};
 use cmread::procfs::discover_pid;
 
 const OFF_PLAYER_CAMERA_CONTROLLER: u64 = 0x48;
+const OFF_PLAYER_IS_OWNER: u64 = 0x108;
 const OFF_PLAYER_HEALTH: u64 = 0xb8;
 const OFF_PLAYER_POS: u64 = 0x110;
 const OFF_HEALTH_LAST_KNOWN: u64 = 0xd0;
@@ -51,6 +53,7 @@ const COL_TRACER: u32 = 0xFFFFFF;
 struct Opts {
     pid: Option<i32>,
     display: String,
+    selftest: bool,
 }
 
 fn parse_args() -> Opts {
@@ -72,6 +75,7 @@ fn parse_args() -> Opts {
                     o.display = d.clone();
                 }
             }
+            "--selftest" => o.selftest = true,
             _ => {}
         }
         i += 1;
@@ -124,18 +128,20 @@ fn list_elements(mem: &dyn Memory, list: u64) -> Vec<u64> {
     out
 }
 
-fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<PlayerTarget> {
-    let Some(pr) =
-        cmread::il2cpp::find_classes(classes, "CombatMaster.Battle.Gameplay.Player.PlayerRoot")
-            .into_iter()
-            .next()
-            .or_else(|| {
-                cmread::il2cpp::find_classes(classes, "PlayerRoot")
-                    .into_iter()
-                    .next()
-            })
-            .cloned()
-    else {
+fn find_player_root(classes: &[cmread::il2cpp::ClassInfo]) -> Option<cmread::il2cpp::ClassInfo> {
+    cmread::il2cpp::find_classes(classes, "CombatMaster.Battle.Gameplay.Player.PlayerRoot")
+        .into_iter()
+        .next()
+        .or_else(|| {
+            cmread::il2cpp::find_classes(classes, "PlayerRoot")
+                .into_iter()
+                .next()
+        })
+        .cloned()
+}
+
+fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec<PlayerTarget> {
+    let Some(pr) = pr else {
         return Vec::new();
     };
     if pr.static_fields == 0 {
@@ -146,10 +152,19 @@ fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<
     let roots = list_elements(mem, all);
     let mut out = Vec::new();
     for root in roots {
-        let Some(pos) = read_vec3(mem, root + OFF_PLAYER_POS) else {
+        let pos_opt = read_vec3(mem, root + OFF_PLAYER_POS);
+        let is_owner = mem
+            .read_vec(root + OFF_PLAYER_IS_OWNER, 1)
+            .map(|b| b.first().copied().unwrap_or(0) != 0)
+            .unwrap_or(false);
+        let is_local = root == my_player || is_owner;
+        // Local player can be at (0,0,0) before spawn while its CameraController
+        // is already valid; keep it so ADS gating and camera work. Other players
+        // at origin are unspawned placeholders and are skipped.
+        let Some(pos) = pos_opt else {
             continue;
         };
-        if pos.iter().all(|v| *v == 0.0) {
+        if !is_local && pos.iter().all(|v| *v == 0.0) {
             continue;
         }
         let hp_ptr = mem.read_u64(root + OFF_PLAYER_HEALTH).unwrap_or(0);
@@ -158,7 +173,6 @@ fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<
         } else {
             0
         };
-        let is_local = root == my_player;
         let ads = if is_local {
             let cam_ptr = mem
                 .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
@@ -178,7 +192,7 @@ fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<
             pos: Vec3::new(pos[0], pos[1], pos[2]),
             hp,
             head: Vec3::new(pos[0], pos[1] + AIM_HEIGHT, pos[2]),
-            feet: Vec3::new(pos[0], pos[1], pos[2]),
+            feet: Vec3::new(pos[0], pos[1] - EYE_HEIGHT, pos[2]),
             ads,
         });
     }
@@ -202,6 +216,7 @@ struct LiveGame {
     pid: i32,
     mem: LiveMem,
     classes: Vec<cmread::il2cpp::ClassInfo>,
+    player_root: Option<cmread::il2cpp::ClassInfo>,
     class_scan_frame: u64,
 }
 
@@ -209,38 +224,46 @@ impl LiveGame {
     fn open(pid: i32) -> Result<Self, String> {
         let mem = LiveMem::open(pid)?;
         let classes = cmread::il2cpp::scan_classes(&mem);
+        let player_root = find_player_root(&classes);
         Ok(Self {
             pid,
             mem,
             classes,
+            player_root,
             class_scan_frame: 0,
         })
     }
 
     fn maybe_rescan(&mut self, frame: u64) {
-        if frame.saturating_sub(self.class_scan_frame) >= 600 {
+        let needs = self
+            .player_root
+            .as_ref()
+            .map(|pr| pr.static_fields == 0)
+            .unwrap_or(true);
+        if needs && frame.saturating_sub(self.class_scan_frame) >= 1800 {
             self.class_scan_frame = frame;
             self.classes = cmread::il2cpp::scan_classes(&self.mem);
+            self.player_root = find_player_root(&self.classes);
         }
     }
 
     fn camera(&self) -> Option<Camera> {
-        let pr = cmread::il2cpp::find_classes(
-            &self.classes,
-            "CombatMaster.Battle.Gameplay.Player.PlayerRoot",
-        )
-        .into_iter()
-        .next()?;
-        if pr.static_fields == 0 {
-            return None;
-        }
-        let my_player = self.mem.read_u64(pr.static_fields + 0x8).ok()?;
-        if my_player == 0 {
+        // Prefer the live AllPlayers entry flagged IsOwner (local player);
+        // fall back to PlayerRoot.MyPlayer static if it still resolves.
+        let pr = self.player_root.as_ref()?;
+        let players = read_players(&self.mem, Some(pr));
+        let local_root = players.iter().find(|p| p.is_local).map(|p| p.root);
+        let root = match (local_root, pr.static_fields) {
+            (Some(r), _) => r,
+            (None, sf) if sf != 0 => self.mem.read_u64(sf + 0x8).ok()?,
+            _ => return None,
+        };
+        if root == 0 {
             return None;
         }
         let cam_ptr = self
             .mem
-            .read_u64(my_player + OFF_PLAYER_CAMERA_CONTROLLER)
+            .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
             .ok()?;
         if cam_ptr == 0 {
             return None;
@@ -249,7 +272,7 @@ impl LiveGame {
         let rot = read_vec3(&self.mem, cam_ptr + OFF_CAMERA_WORLD_ROT)?;
         let fov = self.mem.read_f32(cam_ptr + OFF_CAMERA_FOV).unwrap_or(60.0);
         Some(Camera {
-            pos: Vec3::new(pos[0], pos[1], pos[2]),
+            pos: Vec3::new(pos[0], pos[1] + CAMERA_Y_OFFSET, pos[2]),
             yaw_deg: rot[1],
             pitch_deg: rot[0],
             fov_deg: if (20.0..=150.0).contains(&fov) {
@@ -269,7 +292,7 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
             continue;
         }
         let en = t.feet;
-        let head = t.head;
+        let head = Vec3::new(t.head.x, t.head.y + HEAD_TOP, t.head.z);
         let (Some(feet_p), Some(head_p)) = (cam.project(en), cam.project(head)) else {
             continue;
         };
@@ -315,45 +338,34 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
 }
 
 fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInput>) {
-    // Only engage while aiming down sights: local PlayerRoot._cameraController.
-    // _adsPercent (> threshold) or fallback WeaponBase._adsPercent.
     let local_ads = targets
         .iter()
         .find(|t| t.is_local)
         .map(|t| t.ads)
         .unwrap_or(0.0);
-    let ads_threshold = read_f32("/tmp/cmaim_ads_min", 0.1);
-    if local_ads < ads_threshold {
+    let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
+    if !aim::should_engage(local_ads, ads_min) {
         return;
     }
-    let fov_lim = read_f32("/tmp/cmaim_fov", 25.0);
+    let fov = read_f32("/tmp/cmaim_fov", 25.0);
     let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
-    let sens = read_f32("/tmp/cmaim_sens", 4.0).max(0.05);
-    let mut best: Option<(&PlayerTarget, f32)> = None;
-    for t in targets {
-        if t.is_local || t.hp <= 0 {
-            continue;
-        }
-        // Score by angular distance to the crosshair/forward ray: the smallest
-        // angle is the player closest to the line of sight.
-        let ang = cam.angle_deg(t.head);
-        if ang <= fov_lim && best.map(|(_, b)| ang < b).unwrap_or(true) {
-            best = Some((t, ang));
-        }
-    }
-    let Some((t, _)) = best else {
+    let sens = read_f32("/tmp/cmaim_sens", 5.7).max(0.05);
+    let candidates: Vec<aim::AimCandidate> = targets
+        .iter()
+        .map(|t| aim::AimCandidate {
+            head: t.head,
+            alive: t.hp > 0,
+            is_local: t.is_local,
+        })
+        .collect();
+    let Some(idx) = aim::select_target(cam, &candidates, fov) else {
         return;
     };
-    let Some(sp) = cam.project(t.head) else {
-        return;
-    };
-    let (cx, cy) = (cam.width * 0.5, cam.height * 0.5);
-    let dx = (sp.x - cx) * smooth / sens;
-    let dy = (sp.y - cy) * smooth / sens;
-    if dx.abs() > 0.05 || dy.abs() > 0.05 {
+    let (dx, dy) = aim::mouse_delta(cam, targets[idx].head, smooth, sens);
+    if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
             unsafe {
-                inp.relative_motion(dx.round() as i32, dy.round() as i32);
+                inp.relative_motion(dx, dy);
             }
         }
     }
@@ -375,6 +387,37 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if opts.selftest {
+        let players = read_players(&game.mem, game.player_root.as_ref());
+        let cam = game.camera();
+        println!("selftest pid={} players={}", game.pid, players.len());
+        if let Some(c) = cam {
+            println!(
+                "camera pos=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2}",
+                c.pos.x, c.pos.y, c.pos.z, c.yaw_deg, c.pitch_deg, c.fov_deg
+            );
+            for (i, p) in players.iter().enumerate() {
+                let hp = c.project(p.head);
+                let fp = c.project(p.feet);
+                println!(
+                    "  #{i} local={} root=0x{:x} pos=({:.3},{:.3},{:.3}) hp={} ads={:.3} head_angle={:.2} head_screen={:?} feet_screen={:?}",
+                    p.is_local,
+                    p.root,
+                    p.pos.x,
+                    p.pos.y,
+                    p.pos.z,
+                    p.hp,
+                    p.ads,
+                    c.angle_deg(p.head),
+                    hp.map(|s| (s.x, s.y, s.depth)),
+                    fp.map(|s| (s.x, s.y, s.depth)),
+                );
+            }
+        } else {
+            println!("camera: none");
+        }
+        return;
+    }
     let mut overlay = match unsafe { cmoverlay::Overlay::open(&opts.display) } {
         Ok(o) => o,
         Err(e) => {
@@ -396,8 +439,13 @@ fn main() {
             thread::sleep(Duration::from_millis(200));
             continue;
         }
-        game.maybe_rescan(frame);
-        let players = read_players(&game.mem, &game.classes);
+        let players = read_players(&game.mem, game.player_root.as_ref());
+        if players.is_empty() {
+            // Only rescan classes while idle (menu/results) if PlayerRoot static
+            // fields are not initialized yet; scanning all classes every frame
+            // was the previous ~10 fps bottleneck.
+            game.maybe_rescan(frame);
+        }
         let cam = match game.camera() {
             Some(c) => c,
             None => {
@@ -417,18 +465,76 @@ fn main() {
         unsafe {
             overlay.flush();
         }
+        let debug_state = exists("/tmp/cmaim_state_on");
+        if debug_state && frame % 3 == 0 {
+            let local = players.iter().find(|p| p.is_local);
+            let mut state = format!(
+                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} players={}\n",
+                frame,
+                cam.pos.x,
+                cam.pos.y,
+                cam.pos.z,
+                cam.yaw_deg,
+                cam.pitch_deg,
+                cam.fov_deg,
+                local.map(|p| p.ads).unwrap_or(0.0),
+                players.len()
+            );
+            for (i, p) in players.iter().enumerate() {
+                let sp = cam.project(p.head);
+                let fp = cam.project(p.feet);
+                state.push_str(&format!(
+                    "#{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} head={:?} feet={:?}\n",
+                    p.is_local,
+                    p.hp,
+                    p.pos.x,
+                    p.pos.y,
+                    p.pos.z,
+                    cam.angle_deg(p.head),
+                    sp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                    fp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                ));
+            }
+            let _ = fs::write("/tmp/cmaim_state.txt", state);
+        }
         if exists("/tmp/cmaim_aim") && input.is_some() {
             aim_step(&cam, &players, &mut input);
         }
-        frame += 1;
-        if frame % 300 == 0 {
+        if debug_state && frame % 180 == 0 {
+            let local = players
+                .iter()
+                .find(|p| p.is_local)
+                .map(|p| format!("root=0x{:x} ads={:.3}", p.root, p.ads))
+                .unwrap_or_else(|| "none".into());
             eprintln!(
-                "cmaim: pid={} frame={} players={}",
+                "cmaim: pid={} frame={} players={} local={} cam=({:.2},{:.2},{:.2}) yaw={:.2} pitch={:.2} fov={:.1}",
                 game.pid,
                 frame,
-                players.len()
+                players.len(),
+                local,
+                cam.pos.x,
+                cam.pos.y,
+                cam.pos.z,
+                cam.yaw_deg,
+                cam.pitch_deg,
+                cam.fov_deg
             );
+            for (i, p) in players.iter().enumerate() {
+                let head = cam.project(p.head);
+                eprintln!(
+                    "  #{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} screen=({},{})",
+                    p.is_local,
+                    p.hp,
+                    p.pos.x,
+                    p.pos.y,
+                    p.pos.z,
+                    cam.angle_deg(p.head),
+                    head.map(|s| s.x.round() as i32).unwrap_or(-9999),
+                    head.map(|s| s.y.round() as i32).unwrap_or(-9999),
+                );
+            }
         }
+        frame += 1;
         thread::sleep(Duration::from_millis(16));
     }
 }
