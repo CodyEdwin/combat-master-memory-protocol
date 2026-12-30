@@ -86,7 +86,7 @@ immediately even if the game's ADS animation is still decaying. `cmaim` never
 synthesizes mouse button input. When engaged it picks the alive
 enemy **closest to the crosshair** (smallest angle from the camera forward vector
 within `fov`) and moves the mouse toward the **centre of the chest**
-(`feet + 1.20 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
+(`feet + 1.00 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
 `smooth` and `sens` (aims directly at the target yaw/pitch error, so it does not
 depend on FOV/screen resolution). Target selection is locked to the current
 target (`PlayerRoot` id) while it stays alive inside the FOV; it only switches
@@ -117,7 +117,7 @@ visibly above it.
   publishes `/tmp/cm_players_state.txt` (~30 Hz live); `cmaim` matches entries by
   `PlayerRoot` pointer and overrides the network positions. Box top is
   `feet + 1.54 m` (`EYE_HEIGHT`) plus `0.02 m` (`HEAD_TOP`); feet are the
-  Transform position. The aim target is `feet + 1.20 m` (`CHEST_HEIGHT`, centre of
+  Transform position. The aim target is `feet + 1.00 m` (`CHEST_HEIGHT`, centre of
   the upper torso); the ESP box top and head marker use `feet + 1.54 m`
   (`EYE_HEIGHT`) plus `HEAD_TOP`. Without the chams file, `cmaim` falls back to
   the root network field.
@@ -139,7 +139,7 @@ via IL2CPP (future work).
 - The external overlay depends on the injected `chams` helper to publish fresh
   camera and Transform positions; without it the fallback positions are stale and
   ESP/aim will drift.
-- Aim target uses Transform feet + constant chest height (1.20 m) rather than a
+- Aim target uses Transform feet + constant chest height (1.00 m) rather than a
   bone/hitbox component; chest offsets may vary slightly by stance/crouch.
 - Radar is a top-down 2D view (no elevation), so enemies above/below the player
   share the same XZ direction; the range is 60 m and enemies beyond that clamp to
@@ -184,10 +184,11 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   the `(800,450)` crosshair; an earlier clean-build aim capture (`a2.png`) scored
   `CLEAR KILL — ONE SHOT, ONE KILL +125 XP` while targeting the enemy.
 - **Chest-centre aim point:** after decoupling the aim point from the ESP head
-  point, live ADS state (e.g. `frame=1560`, target `#1`) projected
-  `head=(873,440)`, `feet=(873,487)`, `aim=(873,451)` — the crosshair height
-  `(y≈450)` sits on the chest point (1.20 m above feet), ~11 px below the head
-  marker, while targeting uses the chest point (`aim_ang`).
+  point, live ADS state projected the crosshair on the chest point while the
+  head marker sat visibly above it. `CHEST_HEIGHT` was lowered from 1.20 m to
+  **1.00 m** (mid-torso/chest below the neck/shoulders) so normal kills are
+  chest/body shots and aiming slightly up can still produce headshots; ESP box
+  top/head marker remain at `feet + 1.54 m + HEAD_TOP`.
 - **Radar:** synchronized live capture (`radar2.png`, `frame=10215`,
   `yaw=-57.58`, local alive) shows the top-left radar overlay: green local dot at
   centre, 3 alive enemies as red dots around it, dead players skipped, with the

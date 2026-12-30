@@ -104,10 +104,11 @@ impl Camera {
 pub const EYE_HEIGHT: f32 = 1.54;
 /// Extra height above the eye to cover the top of the head for ESP boxes.
 pub const HEAD_TOP: f32 = 0.02;
-/// Aim point height above the feet: centre of the chest / upper torso, so the
-/// aimbot targets body shots instead of the head. Full character height is
-/// ~1.70 m, so 1.20 m sits at chest/sternum level (head starts around 1.50 m).
-pub const CHEST_HEIGHT: f32 = 1.20;
+/// Aim point height above the feet: centre of the chest / mid-torso, so the
+/// aimbot targets body shots instead of the head/neck. Character height is
+/// ~1.55-1.70 m; 1.00 m sits in the chest below the shoulders/neck and leaves
+/// clear room to aim up for a headshot.
+pub const CHEST_HEIGHT: f32 = 1.00;
 
 #[cfg(test)]
 mod tests {
