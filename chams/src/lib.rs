@@ -4,7 +4,7 @@
 //! - `log`: append-only file logger
 //! - `api`: validated IL2CPP API table access (build-specific slots + RVAs)
 //! - `materials`: through-wall material factory (shader, colour, ZTest, queue)
-//! - `chams`: player/renderer discovery, team + visibility classification, application
+//! - `chams`: player discovery, renderer→player mapping, per-part visibility, application
 //! - `hook`: main-thread trampoline on a per-frame `Update`
 //!
 //! The library is opt-in: it only does anything once explicitly loaded into the

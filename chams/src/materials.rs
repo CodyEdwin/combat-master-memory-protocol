@@ -11,11 +11,9 @@ use std::ffi::c_void;
 use crate::api::{Api, ImageInfo, TYPE_KIND_STRING};
 use crate::log::{log_line, log_once};
 
-/// Enemy silhouette colour when occluded (RGBA, bright red).
-pub const COLOR_ENEMY: [f32; 4] = [1.0, 0.08, 0.08, 1.0];
-/// Teammate silhouette colour when occluded (RGBA, blue).
-pub const COLOR_TEAM: [f32; 4] = [0.1, 0.5, 1.0, 1.0];
-/// Silhouette colour when any part of the player is in line of sight (00FF00 green).
+/// Colour for a part hidden behind geometry (RGBA, bright red).
+pub const COLOR_OCCLUDED: [f32; 4] = [1.0, 0.08, 0.08, 1.0];
+/// Colour for a part in line of sight (RGBA, green #00FF00).
 pub const COLOR_VISIBLE: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
 /// Overlay render queue: drawn after opaque geometry and transparents.
 pub const RENDER_QUEUE_OVERLAY: i32 = 4000;
@@ -46,8 +44,8 @@ pub struct MaterialFactory {
     set_render_queue: *mut c_void,
     get_render_queue: *mut c_void,
     shader_is_supported: *mut c_void,
-    /// Strong GC handles that keep created materials alive across matches.
-    handles: Vec<u32>,
+    /// Strong GC handles keeping the created materials alive across matches/GC.
+    handles: Vec<*mut c_void>,
 }
 
 impl MaterialFactory {
@@ -108,32 +106,41 @@ impl MaterialFactory {
         })
     }
 
-    /// Create and GC-root the occluded colour materials and the in-sight green one.
+    /// Create the occluded (red) and in-sight (green) materials and root them
+    /// with strong IL2CPP GC handles so they stay valid across GC cycles and
+    /// matches. The helper creates them once and reuses them.
     ///
     /// # Safety
     /// Main thread only.
-    pub unsafe fn create_materials(&mut self) -> Option<([*mut c_void; 3], [u32; 3])> {
+    pub unsafe fn create_materials(&mut self) -> Option<[*mut c_void; 2]> {
         let shader = self.find_supported_shader()?;
-        let mut mats = [std::ptr::null_mut(); 3];
-        for (i, color) in [COLOR_ENEMY, COLOR_TEAM, COLOR_VISIBLE]
-            .into_iter()
-            .enumerate()
-        {
+        let shader_handle = (self.api.gchandle_new)(shader, 0);
+        if shader_handle.is_null() {
+            log_line("gchandle_new failed for shader");
+            return None;
+        }
+        self.handles.push(shader_handle);
+        let mut mats = [std::ptr::null_mut(); 2];
+        for (i, color) in [COLOR_OCCLUDED, COLOR_VISIBLE].into_iter().enumerate() {
             mats[i] = self.build_material(shader, color);
             if mats[i].is_null() {
                 return None;
             }
         }
-        let mut handles = [0u32; 3];
-        for i in 0..3 {
+        let mut handles = [std::ptr::null_mut(); 2];
+        for i in 0..2 {
             handles[i] = (self.api.gchandle_new)(mats[i], 0);
+            if handles[i].is_null() {
+                log_line(&format!("gchandle_new failed for material {i}"));
+                return None;
+            }
             self.handles.push(handles[i]);
         }
         log_line(&format!(
-            "materials ready: enemy(red)={:p} team(blue)={:p} visible(green)={:p} handles={handles:?}",
-            mats[0], mats[1], mats[2]
+            "materials ready: shader={shader:p} handle={shader_handle:p} occluded(red)={:p} visible(green)={:p} handles=({:p},{:p})",
+            mats[0], mats[1], handles[0], handles[1]
         ));
-        Some((mats, handles))
+        Some(mats)
     }
 
     unsafe fn find_supported_shader(&self) -> Option<*mut c_void> {

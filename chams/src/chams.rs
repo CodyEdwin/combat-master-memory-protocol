@@ -2,13 +2,18 @@
 //!
 //! Discovery path:
 //! 1. `PlayerRoot.AllPlayers` static root (list of live `PlayerRoot` objects).
-//! 2. For each player, `PlayerRoot.get_TeamId()` gives team classification.
-//! 3. `Component.get_gameObject()` -> `GameObject.GetComponentsInChildren(
-//!    typeof(Renderer), true)` yields that player's renderer objects.
-//! 4. Visibility: `Physics.Linecast` from the local camera to several body
-//!    sample points, masking out actor layers. Any unobstructed sample means the
-//!    player is "in sight" and gets the green material; otherwise occluded
-//!    players get red (enemies) or blue (teammates).
+//! 2. `Resources.FindObjectsOfTypeAll(typeof(Renderer))` yields every loaded
+//!    Renderer. Only actor layers are kept: 14 Player, 15 PlayerRagdoll,
+//!    17 PlayerWeapon, 18 PlayerObstacle, 19 Actor. Dead players/ragdolls are
+//!    filtered by `PlayerHealth._lastKnowHealth` instead of by layer.
+//! 3. Each kept renderer is assigned to the nearest `PlayerRoot` within 1.8 m
+//!    horizontally and 2.8 m vertically of the player position. The visible
+//!    character/weapon meshes are not children of `PlayerRoot`'s GameObject, so
+//!    position matching is what ties them to a player. The local player is skipped.
+//! 4. Per-renderer visibility: `Physics.Linecast` from the local camera to five
+//!    points around the renderer world bounds (centre, top, bottom, left, right).
+//!    Any unobstructed sample means that part is in view -> green material;
+//!    otherwise the part is behind something -> red through-wall material.
 //!
 //! All Unity managed calls in this module must run on the Unity main thread;
 //! `hook` routes a per-frame `Update` into `on_frame`.
@@ -28,13 +33,74 @@ const OFF_ARRAY_DATA: usize = 0x20;
 const OFF_PLAYER_STATIC_MYPLAYER: usize = 0x8;
 const OFF_PLAYER_STATIC_ALLPLAYERS: usize = 0x18;
 const OFF_PLAYER_CAMERA_CONTROLLER: usize = 0x48;
+const OFF_PLAYER_HEALTH: usize = 0xb8;
 const OFF_PLAYER_POSITION: usize = 0x110;
+/// PlayerHealth._lastKnowHealth (i32, 0 while dead/respawning).
+const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
 const OFF_CAMERA_TARGET_POS: usize = 0x1f0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
 const OFF_OBJECT_CACHED_PTR: usize = 0x10;
 
-/// Height offsets (metres above PlayerRoot position) sampled for line of sight.
-const BODY_SAMPLES: [f32; 4] = [0.2, 0.7, 1.2, 1.7];
+/// Renderer layers that can belong to a player model: 14 Player,
+/// 15 PlayerRagdoll (the visible character body uses this layer while alive
+/// too), 17 PlayerWeapon, 18 PlayerObstacle, 19 Actor. Dead ragdolls are not
+/// excluded by layer; they are filtered by the owner's health (see
+/// `health_alive` / `player_alive`).
+const ACTOR_LAYERS: [i32; 5] = [14, 15, 17, 18, 19];
+
+fn is_actor_layer(layer: i32) -> bool {
+    ACTOR_LAYERS.contains(&layer)
+}
+
+/// Sample points around a world-space renderer AABB: centre, top, bottom,
+/// right and left. A part is "in view" if any of these is unobstructed.
+fn bounds_samples(center: [f32; 3], extents: [f32; 3]) -> [[f32; 3]; 5] {
+    [
+        center,
+        [center[0], center[1] + extents[1] * 0.5, center[2]],
+        [center[0], center[1] - extents[1] * 0.5, center[2]],
+        [center[0] + extents[0] * 0.6, center[1], center[2]],
+        [center[0] - extents[0] * 0.6, center[1], center[2]],
+    ]
+}
+
+/// Debounce one renderer: flips to in-sight only after two consecutive
+/// unobstructed samples; an obstructed sample hides the part immediately.
+fn stable_visibility_step(entry: &mut (bool, u8), raw: bool) -> bool {
+    if entry.0 == raw {
+        entry.1 = (entry.1 + 1).min(4);
+    } else {
+        entry.0 = raw;
+        entry.1 = 1;
+    }
+    entry.0 && entry.1 >= 2
+}
+
+/// UnityEngine.Object::m_CachedPtr != 0 means the native object is still alive.
+fn is_alive(obj: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    unsafe { *((obj as *const u8).add(OFF_OBJECT_CACHED_PTR) as *const usize) != 0 }
+}
+
+/// A player is dead when a valid PlayerHealth reports `_lastKnowHealth <= 0`.
+/// Missing or implausible health reads are treated as alive (unknown).
+fn health_alive(health_valid: bool, health: i32) -> bool {
+    if !health_valid || !(-1_000..=100_000).contains(&health) {
+        return true;
+    }
+    health > 0
+}
+
+fn pick_material(visible: bool, occluded: *mut c_void, in_sight: *mut c_void) -> *mut c_void {
+    if visible {
+        in_sight
+    } else {
+        occluded
+    }
+}
+
 /// Game layers that count as world occluders (from LayerMask.LayerToName):
 /// 0=Default, 16=ClimbingColl, 23=Platforms, 24=PlatformsActor, 31=TriggerHittableSurface.
 const ENV_LAYER_NAMES: &[&str] = &[
@@ -46,96 +112,50 @@ const ENV_LAYER_NAMES: &[&str] = &[
 ];
 const FALLBACK_ENV_MASK: i32 = 0x8181_0001u32 as i32;
 
-/// Role of a player for colour selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlayerRole {
-    Local,
-    Enemy,
-    Team,
-}
-
-/// Decide how each player should be coloured from per-player team ids.
-///
-/// Returns `(use_team_colours, roles)`. Team colours are only used when the
-/// game actually reports more than one distinct team id (FFA modes report one
-/// shared id or none, in which case everyone except the local player is red).
-pub fn classify_teams(
-    teams: &[Option<i32>],
-    local_index: Option<usize>,
-) -> (bool, Vec<PlayerRole>) {
-    let distinct: HashSet<i32> = teams.iter().flatten().copied().collect();
-    let use_teams = distinct.len() > 1;
-    let local_team = local_index.and_then(|i| teams.get(i).copied().flatten());
-    let roles = teams
-        .iter()
-        .enumerate()
-        .map(|(i, team)| {
-            if Some(i) == local_index {
-                PlayerRole::Local
-            } else if use_teams && *team == local_team {
-                PlayerRole::Team
-            } else {
-                PlayerRole::Enemy
-            }
-        })
-        .collect();
-    (use_teams, roles)
-}
-
-/// Material slot for a player's renderers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaterialChoice {
-    Enemy,
-    Team,
-    Visible,
-}
-
-/// Pick the material slot given role + visibility (in sight = green).
-pub fn choose_material(role: PlayerRole, visible: bool) -> MaterialChoice {
-    if visible {
-        MaterialChoice::Visible
-    } else if role == PlayerRole::Team {
-        MaterialChoice::Team
-    } else {
-        MaterialChoice::Enemy
-    }
-}
-
 /// Resolved classes, methods and materials used by the main-thread frame loop.
 pub struct Chams {
     api: Api,
     player_root: *mut c_void,
     update_method: *mut c_void,
-    get_team_id: *mut c_void,
-    team_debug_logged: bool,
-    get_game_object: *mut c_void,
-    get_components_2: *mut c_void,
-    get_components_1: *mut c_void,
     renderer_type: *mut c_void,
+    /// Strong GC handle rooting `renderer_type` for the helper's lifetime.
+    _renderer_type_handle: *mut c_void,
     set_shared_material: *mut c_void,
-    /// Renderer.SetPropertyBlock(MaterialPropertyBlock) — called with null to
-    /// drop per-renderer overrides that could override our material's _Color.
-    clear_property_block: *mut c_void,
+    /// Replace every material slot of a multi-submesh Renderer.
+    get_shared_materials: *mut c_void,
+    set_shared_materials: *mut c_void,
+    /// Scene renderer discovery: `Resources.FindObjectsOfTypeAll(typeof(Renderer))`.
+    /// The visible character models/weapons are NOT children of PlayerRoot's
+    /// GameObject; they are located by matching renderer world positions to
+    /// PlayerRoot positions.
+    resources_find_all: *mut c_void,
+    bounds_getter: *mut c_void,
+    comp_get_transform: *mut c_void,
+    comp_get_game_object: *mut c_void,
+    go_get_layer: *mut c_void,
+    transform_get_position: *mut c_void,
+    all_renderers: Vec<(*mut c_void, *mut c_void)>,
+    actor_renderers: HashMap<usize, Vec<*mut c_void>>,
+    player_sig: Vec<usize>,
+    last_map_tick: u64,
     physics_linecast: *mut c_void,
     layer_to_name: *mut c_void,
     layers_probe_done: bool,
     env_mask: i32,
-    vis_debug_logged: bool,
     first_tick_logged: bool,
-    /// false = classic through-wall red for all non-local players (default);
-    /// true  = team colours + line-of-sight green (enable via /tmp/cmchams_mode).
-    visibility_mode: bool,
+    /// True once a match's `AllPlayers` list becomes non-empty.
+    match_active: bool,
     factory: MaterialFactory,
 
     material_enemy: *mut c_void,
-    material_team: *mut c_void,
     material_visible: *mut c_void,
     materials_ready: bool,
-    // Strong GC handles for managed objects referenced only from native code.
-    _gc_handles: Vec<u32>,
 
     /// Renderer pointer -> material last assigned.
     applied_renderers: HashMap<usize, *mut c_void>,
+    /// Renderer pointer -> original sharedMaterials slots, saved before the
+    /// first overwrite so dead players/leftover parts can be restored.
+    original_materials: HashMap<usize, Vec<*mut c_void>>,
     /// Per-player visibility debounce: (last raw value, stable samples).
     visibility_state: HashMap<usize, (bool, u8)>,
     last_reapply_tick: u64,
@@ -165,12 +185,18 @@ impl Chams {
         );
         let renderer_cls = api.find_class(images, core, "UnityEngine", "Renderer");
         let game_object_cls = api.find_class(images, core, "UnityEngine", "GameObject");
+        let resources_cls = api.find_class(images, core, "UnityEngine", "Resources");
+        let component_cls = api.find_class(images, core, "UnityEngine", "Component");
+        let transform_cls = api.find_class(images, core, "UnityEngine", "Transform");
         let physics_cls = api.find_class_any(images, "UnityEngine", "Physics");
         let game_client = api.find_class(images, client, "CombatMaster.Client", "GameClient");
         for (label, ptr) in [
             ("PlayerRoot", player_root),
             ("Renderer", renderer_cls),
             ("GameObject", game_object_cls),
+            ("Resources", resources_cls),
+            ("Component", component_cls),
+            ("Transform", transform_cls),
             ("Physics", physics_cls),
             ("GameClient", game_client),
         ] {
@@ -184,12 +210,15 @@ impl Chams {
         if update_method.is_null() {
             update_method = api.method(player_root, "Update", 0);
         }
-        let get_team_id = api.method(player_root, "get_TeamId", 0);
-        let get_game_object = api.method(player_root, "get_gameObject", 0);
-        let get_components_2 = api.method(game_object_cls, "GetComponentsInChildren", 2);
-        let get_components_1 = api.method(game_object_cls, "GetComponentsInChildren", 1);
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
-        let clear_property_block = api.method(renderer_cls, "SetPropertyBlock", 1);
+        let get_shared_materials = api.method(renderer_cls, "get_sharedMaterials", 0);
+        let set_shared_materials = api.method(renderer_cls, "set_sharedMaterials", 1);
+        let bounds_getter = api.method(renderer_cls, "get_bounds", 0);
+        let resources_find_all = api.method(resources_cls, "FindObjectsOfTypeAll", 1);
+        let comp_get_transform = api.method(component_cls, "get_transform", 0);
+        let comp_get_game_object = api.method(component_cls, "get_gameObject", 0);
+        let go_get_layer = api.method(game_object_cls, "get_layer", 0);
+        let transform_get_position = api.method(transform_cls, "get_position", 0);
         let layer_mask_cls = api.find_class(images, core, "UnityEngine", "LayerMask");
         let layer_to_name = api.method(layer_mask_cls, "LayerToName", 1);
         // Linecast(Vector3 start, Vector3 end, int layerMask, QueryTriggerInteraction)
@@ -197,10 +226,13 @@ impl Chams {
             api.method_with_param_kind(physics_cls, "Linecast", 4, 2, TYPE_KIND_I4);
         for (label, ptr) in [
             ("Update", update_method),
-            ("get_gameObject", get_game_object),
-            ("GetComponentsInChildren(2)", get_components_2),
-            ("GetComponentsInChildren(1)", get_components_1),
             ("set_sharedMaterial", set_shared_material),
+            ("get_bounds", bounds_getter),
+            ("Resources.FindObjectsOfTypeAll", resources_find_all),
+            ("Component.get_transform", comp_get_transform),
+            ("Component.get_gameObject", comp_get_game_object),
+            ("GameObject.get_layer", go_get_layer),
+            ("Transform.get_position", transform_get_position),
         ] {
             if ptr.is_null() {
                 return Err(format!("method lookup failed: {label}"));
@@ -210,49 +242,53 @@ impl Chams {
         if renderer_type.is_null() {
             return Err("il2cpp_type_get_object(Renderer) returned null".into());
         }
-        // Root the System.Type so a GC cycle cannot collect it while we use it.
         let renderer_type_handle = (api.gchandle_new)(renderer_type, 0);
-
+        if renderer_type_handle.is_null() {
+            return Err("il2cpp_gchandle_new(Renderer Type) returned null".into());
+        }
         let material_cls = factory.material_cls;
         let shader_cls = factory.shader_cls;
         log_line(&format!(
-            "resolved: PlayerRoot={player_root:p} Renderer={renderer_cls:p} Material={material_cls:p} Shader={shader_cls:p} GameObject={game_object_cls:p} Physics={physics_cls:p} GameClient={game_client:p}"
+            "resolved: PlayerRoot={player_root:p} Renderer={renderer_cls:p} Material={material_cls:p} Shader={shader_cls:p} Resources={resources_cls:p} Physics={physics_cls:p} GameClient={game_client:p}"
         ));
         log_line(&format!(
-            "methods: Update={update_method:p} get_TeamId={get_team_id:p} get_gameObject={get_game_object:p} GetComponentsInChildren(2)={get_components_2:p} (1)={get_components_1:p} set_sharedMaterial={set_shared_material:p} Linecast={physics_linecast:p}"
+            "methods: Update={update_method:p} set_sharedMaterial={set_shared_material:p} set_sharedMaterials={set_shared_materials:p} FindObjectsOfTypeAll={resources_find_all:p} get_position={transform_get_position:p} Linecast={physics_linecast:p}"
         ));
         log_line(&format!(
-            "renderer System.Type={renderer_type:p} ({}) handle={renderer_type_handle}",
+            "renderer System.Type={renderer_type:p} ({})",
             object_class_name(renderer_type)
         ));
         Ok(Chams {
             api,
             player_root,
             update_method,
-            get_team_id,
-            team_debug_logged: false,
-            get_game_object,
-            get_components_2,
-            get_components_1,
             renderer_type,
+            _renderer_type_handle: renderer_type_handle,
             set_shared_material,
-            clear_property_block,
+            get_shared_materials,
+            set_shared_materials,
+            resources_find_all,
+            bounds_getter,
+            comp_get_transform,
+            comp_get_game_object,
+            go_get_layer,
+            transform_get_position,
+            all_renderers: Vec::new(),
+            actor_renderers: HashMap::new(),
+            player_sig: Vec::new(),
+            last_map_tick: 0,
             physics_linecast,
             layer_to_name,
             layers_probe_done: false,
             env_mask: FALLBACK_ENV_MASK,
-            vis_debug_logged: false,
             first_tick_logged: false,
-            visibility_mode: std::fs::read_to_string("/tmp/cmchams_mode")
-                .map(|s| s.trim().eq_ignore_ascii_case("visibility"))
-                .unwrap_or(false),
+            match_active: false,
             factory,
             material_enemy: std::ptr::null_mut(),
-            material_team: std::ptr::null_mut(),
             material_visible: std::ptr::null_mut(),
             materials_ready: false,
-            _gc_handles: vec![renderer_type_handle],
             applied_renderers: HashMap::new(),
+            original_materials: HashMap::new(),
             visibility_state: HashMap::new(),
             last_reapply_tick: 0,
             ticks: 0,
@@ -272,10 +308,9 @@ impl Chams {
     pub unsafe fn on_frame(&mut self) {
         if !self.materials_ready {
             match self.factory.create_materials() {
-                Some((mats, _)) => {
+                Some(mats) => {
                     self.material_enemy = mats[0];
-                    self.material_team = mats[1];
-                    self.material_visible = mats[2];
+                    self.material_visible = mats[1];
                     self.materials_ready = true;
                 }
                 None => return,
@@ -318,6 +353,98 @@ impl Chams {
             return std::ptr::null_mut();
         }
         ret
+    }
+
+    /// Assign `mat` to every material slot of a Renderer. Character models
+    /// often use multi-submesh renderers; setting only `sharedMaterial` (slot 0)
+    /// leaves the remaining submeshes with their original materials. We take
+    /// the renderer's sharedMaterials array, overwrite every element with `mat`
+    /// and set it back. Falls back to `set_sharedMaterial` if unavailable.
+    unsafe fn apply_material(&mut self, renderer: *mut c_void, mat: *mut c_void) {
+        if !self.get_shared_materials.is_null() && !self.set_shared_materials.is_null() {
+            let arr = self.invoke0(self.get_shared_materials, renderer);
+            if !arr.is_null() {
+                let len = *((arr as *const u8).add(0x18) as *const i32);
+                if len > 0 && len <= 64 {
+                    let key = renderer as usize;
+                    self.original_materials.entry(key).or_insert_with(|| {
+                        let mut orig = Vec::with_capacity(len as usize);
+                        for i in 0..len as usize {
+                            orig.push(
+                                *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void),
+                            );
+                        }
+                        orig
+                    });
+                    for i in 0..len as usize {
+                        *((arr as *mut u8).add(0x20 + i * 8) as *mut *mut c_void) = mat;
+                    }
+                    let _ = self.invoke1(self.set_shared_materials, renderer, arr);
+                    log_once(
+                        &format!("slots-{len}"),
+                        &format!("renderer material slots: n={len} (all assigned)"),
+                    );
+                    return;
+                }
+            }
+        }
+        let _ = self.invoke1(self.set_shared_material, renderer, mat);
+    }
+
+    /// Put a renderer's original shared materials back (when its owner dies or
+    /// is no longer mapped) and forget it from the colouring state.
+    unsafe fn restore_material(&mut self, renderer: *mut c_void) {
+        let key = renderer as usize;
+        self.applied_renderers.remove(&key);
+        let Some(originals) = self.original_materials.remove(&key) else {
+            return;
+        };
+        if !is_alive(renderer)
+            || self.get_shared_materials.is_null()
+            || self.set_shared_materials.is_null()
+        {
+            return;
+        }
+        let arr = self.invoke0(self.get_shared_materials, renderer);
+        if arr.is_null() {
+            return;
+        }
+        let len = *((arr as *const u8).add(0x18) as *const i32);
+        if !(1..=64).contains(&len) {
+            return;
+        }
+        let mut changed = false;
+        for i in 0..len as usize {
+            let Some(orig) = originals.get(i) else {
+                continue;
+            };
+            let slot = (arr as *mut u8).add(0x20 + i * 8) as *mut *mut c_void;
+            let current = *slot;
+            // Only undo our own assignment; never overwrite materials the game
+            // swapped in after us, and never restore a destroyed original.
+            let ours = current == self.material_enemy || current == self.material_visible;
+            if ours && !orig.is_null() && is_alive(*orig) {
+                *slot = *orig;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.invoke1(self.set_shared_materials, renderer, arr);
+        }
+    }
+
+    /// Restore every renderer that still carries a CHAMS material.
+    unsafe fn restore_all_colored(&mut self) {
+        let keys: HashSet<usize> = self
+            .applied_renderers
+            .keys()
+            .chain(self.original_materials.keys())
+            .copied()
+            .collect();
+        for k in keys {
+            self.restore_material(k as *mut c_void);
+        }
+        self.original_materials.clear();
     }
 
     /// Read `List<T>`/`T[]` managed objects into a Vec of element pointers.
@@ -405,65 +532,153 @@ impl Chams {
         *(statics.add(OFF_PLAYER_STATIC_MYPLAYER) as *const *mut c_void)
     }
 
-    /// Get all Renderer components under a PlayerRoot's GameObject.
-    unsafe fn player_renderers(&self, player: *mut c_void) -> Vec<*mut c_void> {
-        let go = self.invoke0(self.get_game_object, player);
-        if go.is_null() {
-            return Vec::new();
+    /// Snapshot all loaded Renderer components and cache their transforms.
+    /// The visible third-person character/weapon meshes are NOT children of
+    /// PlayerRoot's GameObject, so they are discovered from the scene instead.
+    unsafe fn refresh_scene_renderers(&mut self) {
+        self.all_renderers.clear();
+        let mut params = [self.renderer_type];
+        let (arr, exc) =
+            self.api
+                .invoke(self.resources_find_all, std::ptr::null_mut(), &mut params);
+        if !exc.is_null() || arr.is_null() {
+            log_once(
+                "findall-exc",
+                "Resources.FindObjectsOfTypeAll(Renderer) failed",
+            );
+            return;
         }
-        let comps = if !self.get_components_2.is_null() {
-            let mut include_inactive = true;
-            let mut params = [
-                self.renderer_type,
-                &mut include_inactive as *mut bool as *mut c_void,
-            ];
-            let (ret, exc) = self.api.invoke(self.get_components_2, go, &mut params);
-            if exc.is_null() {
-                ret
-            } else {
-                log_once(
-                    "gcc2-exc",
-                    "GetComponentsInChildren(Type,bool) raised a managed exception",
-                );
-                std::ptr::null_mut()
-            }
-        } else {
-            let mut params = [self.renderer_type];
-            let (ret, exc) = self.api.invoke(self.get_components_1, go, &mut params);
-            if exc.is_null() {
-                ret
-            } else {
-                log_once(
-                    "gcc1-exc",
-                    "GetComponentsInChildren(Type) raised a managed exception",
-                );
-                std::ptr::null_mut()
-            }
-        };
-        if comps.is_null() {
-            return Vec::new();
+        let len = *((arr as *const u8).add(0x18) as *const i32);
+        if !(0..=50_000).contains(&len) {
+            return;
         }
-        self.read_collection(comps)
+        for i in 0..len as usize {
+            let r = *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
+            if r.is_null() || !is_alive(r) {
+                continue;
+            }
+            // Only live character/actor layers (see `is_actor_layer`). World
+            // geometry is on Default (0) and would otherwise fill the screen
+            // when near a player; dead ragdolls (15) are excluded too.
+            let go = self.invoke0(self.comp_get_game_object, r);
+            if go.is_null() {
+                continue;
+            }
+            let lb = self.invoke0(self.go_get_layer, go);
+            if lb.is_null() {
+                continue;
+            }
+            let layer = *((lb as *const u8).add(0x10) as *const i32);
+            if !is_actor_layer(layer) {
+                continue;
+            }
+            let tr = self.invoke0(self.comp_get_transform, r);
+            if !tr.is_null() {
+                self.all_renderers.push((r, tr));
+            }
+        }
     }
 
-    /// Read a player's TeamId via `PlayerRoot.get_TeamId()` (boxed int/enum).
-    unsafe fn team_of(&mut self, p: *mut c_void) -> Option<i32> {
-        if self.get_team_id.is_null() {
-            return None;
+    /// Map visible renderer objects to PlayerRoots by world position. A
+    /// renderer belongs to the nearest player within 1.8 m horizontally /
+    /// 2.8 m vertically (dead players get a wider 2.8 m / 3.4 m capture radius
+    /// so their corpse stays theirs). Only renderers owned by a live player are
+    /// returned for colouring; anything owned by a dead player is ignored.
+    unsafe fn map_actor_renderers(&mut self, players: &[*mut c_void]) {
+        self.actor_renderers.clear();
+        if self.all_renderers.is_empty() {
+            self.refresh_scene_renderers();
         }
-        let boxed = self.invoke0(self.get_team_id, p);
-        if boxed.is_null() {
-            return None;
+        let mut positions: Vec<Option<[f32; 3]>> = Vec::with_capacity(players.len());
+        let mut alive: Vec<bool> = Vec::with_capacity(players.len());
+        for &p in players {
+            positions.push(self.player_position(p));
+            alive.push(self.player_alive(p));
         }
-        let val = *((boxed as *const u8).add(0x10) as *const i32);
-        if !self.team_debug_logged {
-            self.team_debug_logged = true;
-            log_line(&format!(
-                "TeamId boxed={boxed:p} class={} value={val}",
-                object_class_name(boxed)
-            ));
+        for &(r, tr) in &self.all_renderers {
+            let pb = self.invoke0(self.transform_get_position, tr);
+            if pb.is_null() {
+                continue;
+            }
+            let mut rp = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (pb as *const u8).add(0x10),
+                rp.as_mut_ptr() as *mut u8,
+                12,
+            );
+            if !rp.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let mut best: Option<usize> = None;
+            let mut best_d = f32::MAX;
+            for (i, ppos) in positions.iter().enumerate() {
+                // Ignore players that have not spawned at the origin yet.
+                let Some(ppos) = ppos else { continue };
+                if ppos.iter().all(|v| *v == 0.0) {
+                    continue;
+                }
+                let (h_lim, v_lim) = if alive[i] {
+                    (1.8f32, 2.8f32)
+                } else {
+                    (2.8f32, 3.4f32)
+                };
+                let dx = rp[0] - ppos[0];
+                let dz = rp[2] - ppos[2];
+                let dy = rp[1] - ppos[1];
+                let hd = (dx * dx + dz * dz).sqrt();
+                if hd < h_lim && dy.abs() < v_lim {
+                    let d = hd * hd + dy * dy;
+                    if d < best_d {
+                        best_d = d;
+                        best = Some(i);
+                    }
+                }
+            }
+            if let Some(i) = best {
+                // Dead players' bodies/ragdolls are never coloured.
+                if alive[i] {
+                    self.actor_renderers
+                        .entry(players[i] as usize)
+                        .or_default()
+                        .push(r);
+                }
+            }
         }
-        Some(val)
+        // Anything previously coloured that dropped out of the mapping gets
+        // its original materials back.
+        let mapped: HashSet<usize> = self
+            .actor_renderers
+            .values()
+            .flatten()
+            .map(|r| *r as usize)
+            .collect();
+        let stale: Vec<usize> = self
+            .original_materials
+            .keys()
+            .copied()
+            .filter(|k| !mapped.contains(k))
+            .collect();
+        for k in stale {
+            self.restore_material(k as *mut c_void);
+        }
+        let counts: Vec<String> = players
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                format!(
+                    "{i}:{}",
+                    self.actor_renderers
+                        .get(&(*p as usize))
+                        .map(|v| v.len())
+                        .unwrap_or(0)
+                )
+            })
+            .collect();
+        log_line(&format!(
+            "mapped renderers: scene={} players=[{}]",
+            self.all_renderers.len(),
+            counts.join(" ")
+        ));
     }
 
     /// World position of the local camera (CameraController._targetPos @0x1F0).
@@ -500,6 +715,19 @@ impl Chams {
         Some(pos)
     }
 
+    /// False when the player's PlayerHealth reports 0 (dead/ragdoll).
+    unsafe fn player_alive(&self, p: *mut c_void) -> bool {
+        if p.is_null() {
+            return false;
+        }
+        let hp = *((p as *const u8).add(OFF_PLAYER_HEALTH) as *const *mut c_void);
+        if hp.is_null() || (hp as usize) % 8 != 0 {
+            return true;
+        }
+        let health = *((hp as *const u8).add(OFF_HEALTH_LAST_KNOWN) as *const i32);
+        health_alive(true, health)
+    }
+
     /// True if a Physics.Linecast from `from` to `to` hits environment geometry.
     unsafe fn linecast_blocked(&self, from: [f32; 3], to: [f32; 3]) -> bool {
         if self.physics_linecast.is_null() {
@@ -529,54 +757,64 @@ impl Chams {
         *((ret as *const u8).add(0x10)) != 0
     }
 
-    /// Raw visibility: any body sample point reachable from the camera.
-    unsafe fn raw_visibility(
-        &mut self,
-        cam: Option<[f32; 3]>,
-        player_pos: Option<[f32; 3]>,
-        index: usize,
-    ) -> bool {
-        let (Some(cam), Some(base)) = (cam, player_pos) else {
-            if !self.vis_debug_logged {
-                self.vis_debug_logged = true;
-                log_line(&format!(
-                    "visibility unavailable: cam={:?} player#{index} pos={:?}",
-                    cam, player_pos
-                ));
-            }
-            return false;
-        };
-        let mut visible = false;
-        let mut blocked = Vec::new();
-        for dy in BODY_SAMPLES {
-            let target = [base[0], base[1] + dy, base[2]];
-            let b = self.linecast_blocked(cam, target);
-            blocked.push(b);
-            if !b {
-                visible = true;
-                break;
-            }
-        }
-        if !self.vis_debug_logged {
-            self.vis_debug_logged = true;
-            log_line(&format!(
-                "visibility cam=({:.2},{:.2},{:.2}) player#{index}=({:.2},{:.2},{:.2}) blocked={blocked:?} mask={:#x} -> {visible}",
-                cam[0], cam[1], cam[2], base[0], base[1], base[2], self.env_mask
-            ));
-        }
-        visible
+    /// Debounced per-renderer visibility (see `stable_visibility_step`).
+    fn stable_visibility(&mut self, renderer_key: usize, raw: bool) -> bool {
+        let entry = self
+            .visibility_state
+            .entry(renderer_key)
+            .or_insert((raw, 0));
+        stable_visibility_step(entry, raw)
     }
 
-    /// Debounced visibility: requires two consecutive identical samples to flip.
-    fn stable_visibility(&mut self, player_key: usize, raw: bool) -> bool {
-        let entry = self.visibility_state.entry(player_key).or_insert((raw, 0));
-        if entry.0 == raw {
-            entry.1 = (entry.1 + 1).min(4);
-        } else {
-            entry.0 = raw;
-            entry.1 = 0;
+    /// Per-renderer visibility: sample up to five points around the renderer
+    /// bounds (centre, top, bottom, left, right) and return true if any sample
+    /// has a clear Physics.Linecast from the local camera.
+    unsafe fn renderer_visible(&self, cam: Option<[f32; 3]>, renderer: *mut c_void) -> bool {
+        let Some(cam) = cam else {
+            return false;
+        };
+        let mut samples: Vec<[f32; 3]> = Vec::with_capacity(5);
+        let b = self.invoke0(self.bounds_getter, renderer);
+        if !b.is_null() {
+            let mut c = [0f32; 3];
+            let mut e = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (b as *const u8).add(0x10),
+                c.as_mut_ptr() as *mut u8,
+                12,
+            );
+            std::ptr::copy_nonoverlapping(
+                (b as *const u8).add(0x1c),
+                e.as_mut_ptr() as *mut u8,
+                12,
+            );
+            if c.iter().all(|v| v.is_finite()) && e.iter().all(|v| v.is_finite()) {
+                samples.extend(bounds_samples(c, e));
+            }
         }
-        entry.0 && entry.1 >= 1
+        if samples.is_empty() {
+            let tr = self.invoke0(self.comp_get_transform, renderer);
+            let pb = self.invoke0(self.transform_get_position, tr);
+            if pb.is_null() {
+                return false;
+            }
+            let mut p = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (pb as *const u8).add(0x10),
+                p.as_mut_ptr() as *mut u8,
+                12,
+            );
+            if !p.iter().all(|v| v.is_finite()) {
+                return false;
+            }
+            samples.push([p[0], p[1] + 1.0, p[2]]);
+        }
+        for sample in samples {
+            if !self.linecast_blocked(cam, sample) {
+                return true;
+            }
+        }
+        false
     }
 
     unsafe fn tick(&mut self) {
@@ -584,159 +822,156 @@ impl Chams {
         if !self.first_tick_logged {
             self.first_tick_logged = true;
             log_line(&format!(
-                "tick: players={} mode={}",
-                players.len(),
-                if self.visibility_mode {
-                    "visibility"
-                } else {
-                    "classic-red"
-                }
+                "tick: players={} mode=part-visibility",
+                players.len()
             ));
         }
         if players.is_empty() {
             if !self.last_summary.is_empty() {
                 log_line("players gone: clearing CHAMS state");
                 self.last_summary.clear();
+                self.restore_all_colored();
             }
+            self.match_active = false;
             self.applied_renderers.clear();
+            self.original_materials.clear();
             self.visibility_state.clear();
+            self.actor_renderers.clear();
+            self.player_sig.clear();
+            self.all_renderers.clear();
             self.last_reapply_tick = 0;
+            self.last_map_tick = 0;
             return;
         }
-        // Re-apply every ~6 seconds in case the game reassigns renderer materials.
-        if self.last_reapply_tick == 0 || self.ticks.saturating_sub(self.last_reapply_tick) > 90 {
+        if !self.match_active {
+            // First tick of a new match: build fresh materials in the match
+            // scene (a material created while sitting in the menu can be
+            // invalidated by the scene transition) and apply on the next tick.
+            self.match_active = true;
+            self.materials_ready = false;
+            self.material_enemy = std::ptr::null_mut();
+            self.material_visible = std::ptr::null_mut();
+            self.applied_renderers.clear();
+            self.visibility_state.clear();
+            log_line("match start: rebuilding CHAMS materials");
+            return;
+        }
+        // Periodically re-apply in case the game reassigns renderer materials.
+        if self.last_reapply_tick == 0 || self.ticks.saturating_sub(self.last_reapply_tick) > 450 {
             self.applied_renderers.clear();
             self.last_reapply_tick = self.ticks;
         }
         let local = self.local_player();
+        // Map scene renderers (player/actor layers only) to players by position.
+        let sig: Vec<usize> = players.iter().map(|&p| p as usize).collect();
+        let under_mapped = players.iter().any(|&p| {
+            p != local
+                && self.player_alive(p)
+                && self.player_position(p).is_some()
+                && self
+                    .actor_renderers
+                    .get(&(p as usize))
+                    .is_none_or(|v| v.len() < 5)
+        });
+        let need_map = sig != self.player_sig
+            || self.ticks.saturating_sub(self.last_map_tick) >= 300
+            || (under_mapped && self.ticks.saturating_sub(self.last_map_tick) >= 60);
+        if need_map {
+            self.refresh_scene_renderers();
+            self.map_actor_renderers(&players);
+            self.player_sig = sig;
+            self.last_map_tick = self.ticks;
+        }
+        // Layer-name probe -> environment-only raycast mask for line of sight.
+        if !self.layers_probe_done && !self.layer_to_name.is_null() {
+            self.layers_probe_done = true;
+            let mut parts = Vec::new();
+            let mut env_mask_bits: u32 = 0;
+            for layer in 0..32i32 {
+                let mut l = layer;
+                let mut params = [&mut l as *mut i32 as *mut c_void];
+                let (ret, exc) =
+                    self.api
+                        .invoke(self.layer_to_name, std::ptr::null_mut(), &mut params);
+                if exc.is_null() && !ret.is_null() {
+                    if let Some(name) = crate::api::read_managed_string(ret) {
+                        if !name.is_empty() {
+                            let low = name.to_ascii_lowercase();
+                            if ENV_LAYER_NAMES.contains(&low.as_str()) {
+                                env_mask_bits |= 1u32 << (layer as u32);
+                            }
+                            parts.push(format!("{layer}={name}"));
+                        }
+                    }
+                }
+            }
+            if env_mask_bits != 0 {
+                self.env_mask = env_mask_bits as i32;
+            }
+            log_line(&format!(
+                "layers: {} env_mask={:#x}",
+                parts.join(", "),
+                self.env_mask
+            ));
+        }
+        let cam = self.camera_position(local);
         let mut summary = Vec::new();
         let mut newly_applied = 0usize;
-
-        if !self.visibility_mode {
-            // Classic mode: every non-local player gets the red through-wall material.
-            for (idx, &p) in players.iter().enumerate() {
-                if p == local {
-                    summary.push(format!("{idx}:L"));
+        for (idx, &p) in players.iter().enumerate() {
+            if p == local {
+                summary.push(format!("{idx}:L"));
+                continue;
+            }
+            if !self.player_alive(p) {
+                // Dead player (ragdoll): put back original materials on any
+                // parts previously coloured for them so corpses stay clean.
+                if let Some(parts) = self.actor_renderers.remove(&(p as usize)) {
+                    for r in parts {
+                        self.restore_material(r);
+                    }
+                }
+                summary.push(format!("{idx}:D"));
+                continue;
+            }
+            let renderers = self
+                .actor_renderers
+                .get(&(p as usize))
+                .cloned()
+                .unwrap_or_default();
+            let mut green = 0usize;
+            let mut red = 0usize;
+            for (ri, r) in renderers.iter().enumerate() {
+                if !is_alive(*r) {
                     continue;
                 }
-                let renderers = self.player_renderers(p);
-                let mut applied = 0usize;
-                for r in &renderers {
-                    let key = *r as usize;
-                    if self.applied_renderers.get(&key).copied() != Some(self.material_enemy) {
-                        if !self.clear_property_block.is_null() {
-                            let _ =
-                                self.invoke1(self.clear_property_block, *r, std::ptr::null_mut());
-                        }
-                        let _ = self.invoke1(self.set_shared_material, *r, self.material_enemy);
-                        self.applied_renderers.insert(key, self.material_enemy);
-                        applied += 1;
+                let key = *r as usize;
+                let known = self.applied_renderers.contains_key(&key);
+                // First sighting is evaluated immediately; afterwards each
+                // renderer is refreshed every 10 ticks (spread across ticks).
+                if !known || (self.ticks as usize + ri) % 10 == 0 {
+                    let raw = self.renderer_visible(cam, *r);
+                    let visible = self.stable_visibility(key, raw);
+                    let desired =
+                        pick_material(visible, self.material_enemy, self.material_visible);
+                    if self.applied_renderers.get(&key).copied() != Some(desired) {
+                        self.apply_material(*r, desired);
+                        self.applied_renderers.insert(key, desired);
+                        newly_applied += 1;
                     }
                 }
-                newly_applied += applied;
-                summary.push(format!("{idx}:R n={}", renderers.len()));
-            }
-        } else {
-            // Visibility mode: team ids + Physics.Linecast line of sight.
-            if !self.layers_probe_done && !self.layer_to_name.is_null() {
-                self.layers_probe_done = true;
-                let mut parts = Vec::new();
-                let mut env_mask_bits: u32 = 0;
-                for layer in 0..32i32 {
-                    let mut l = layer;
-                    let mut params = [&mut l as *mut i32 as *mut c_void];
-                    let (ret, exc) =
-                        self.api
-                            .invoke(self.layer_to_name, std::ptr::null_mut(), &mut params);
-                    if exc.is_null() && !ret.is_null() {
-                        if let Some(name) = crate::api::read_managed_string(ret) {
-                            if !name.is_empty() {
-                                let low = name.to_ascii_lowercase();
-                                if ENV_LAYER_NAMES.contains(&low.as_str()) {
-                                    env_mask_bits |= 1u32 << (layer as u32);
-                                }
-                                parts.push(format!("{layer}={name}"));
-                            }
-                        }
-                    }
+                if self.applied_renderers.get(&key).copied() == Some(self.material_visible) {
+                    green += 1;
+                } else {
+                    red += 1;
                 }
-                if env_mask_bits != 0 {
-                    self.env_mask = env_mask_bits as i32;
-                }
-                log_line(&format!(
-                    "layers: {} env_mask={:#x}",
-                    parts.join(", "),
-                    self.env_mask
-                ));
             }
-            let cam = self.camera_position(local);
-            let mut teams: Vec<Option<i32>> = Vec::with_capacity(players.len());
-            for &p in &players {
-                teams.push(self.team_of(p));
-            }
-            let local_index = players.iter().position(|&p| p == local);
-            let (use_teams, roles) = classify_teams(&teams, local_index);
-            let mut vis_dbg = Vec::new();
-            for (idx, &p) in players.iter().enumerate() {
-                let role = roles[idx];
-                if role == PlayerRole::Local {
-                    summary.push(format!("{idx}:L"));
-                    continue;
-                }
-                let pos = self.player_position(p);
-                let raw_vis = self.raw_visibility(cam, pos, idx);
-                let visible = self.stable_visibility(p as usize, raw_vis);
-                vis_dbg.push(format!(
-                    "{idx}:pos={} raw={raw_vis} vis={visible}",
-                    pos.is_some()
-                ));
-                let choice = choose_material(role, visible);
-                let mat = match choice {
-                    MaterialChoice::Visible => self.material_visible,
-                    MaterialChoice::Team => self.material_team,
-                    MaterialChoice::Enemy => self.material_enemy,
-                };
-                let renderers = self.player_renderers(p);
-                let mut applied = 0usize;
-                for r in &renderers {
-                    let key = *r as usize;
-                    if self.applied_renderers.get(&key).copied() != Some(mat) {
-                        if !self.clear_property_block.is_null() {
-                            let _ =
-                                self.invoke1(self.clear_property_block, *r, std::ptr::null_mut());
-                        }
-                        let _ = self.invoke1(self.set_shared_material, *r, mat);
-                        self.applied_renderers.insert(key, mat);
-                        applied += 1;
-                    }
-                }
-                newly_applied += applied;
-                summary.push(format!(
-                    "{idx}:{} n={}",
-                    match choice {
-                        MaterialChoice::Visible => "V",
-                        MaterialChoice::Team => "T",
-                        MaterialChoice::Enemy => "E",
-                    },
-                    renderers.len()
-                ));
-            }
-            if self.ticks < 16 || self.ticks % 240 == 0 {
-                log_line(&format!(
-                    "vis cam={:?} mask={:#x} players=[{}]",
-                    cam,
-                    self.env_mask,
-                    vis_dbg.join(" ")
-                ));
-            }
-            let _ = use_teams;
+            summary.push(format!("{idx}:G{green}/R{red} n={}", renderers.len()));
         }
-
         let line = summary.join(" | ");
         let changed = line != self.last_summary;
         let heartbeat = self.ticks.saturating_sub(self.last_log_tick) >= 1800;
         if self.last_summary.is_empty()
-            || (changed && self.ticks.saturating_sub(self.last_log_tick) >= 60)
+            || (changed && self.ticks.saturating_sub(self.last_log_tick) >= 120)
             || heartbeat
         {
             log_line(&format!("apply pass (new={newly_applied}): {line}"));
@@ -780,64 +1015,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ffa_same_team_ids_are_all_enemies() {
-        let teams = [Some(0), Some(0), Some(0)];
-        let (use_teams, roles) = classify_teams(&teams, Some(0));
-        assert!(!use_teams);
-        assert_eq!(
-            roles,
-            vec![PlayerRole::Local, PlayerRole::Enemy, PlayerRole::Enemy]
-        );
+    fn actor_layer_filter_excludes_world_and_local_fx() {
+        // 15 PlayerRagdoll carries live character-body meshes too; dead
+        // players are excluded by health instead of by layer.
+        for layer in [14, 15, 17, 18, 19] {
+            assert!(is_actor_layer(layer), "layer {layer} should be actor");
+        }
+        // World geometry (0), local hands (9), dropped weapons (10), UI (5),
+        // platforms/triggers (23, 31).
+        for layer in [0, 1, 5, 9, 10, 11, 13, 16, 23, 31] {
+            assert!(!is_actor_layer(layer), "layer {layer} should be excluded");
+        }
     }
 
     #[test]
-    fn distinct_team_ids_colour_teammates_blue() {
-        let teams = [Some(1), Some(2), Some(1), None];
-        let (use_teams, roles) = classify_teams(&teams, Some(0));
-        assert!(use_teams);
-        assert_eq!(
-            roles,
-            vec![
-                PlayerRole::Local,
-                PlayerRole::Enemy,
-                PlayerRole::Team,
-                PlayerRole::Enemy
-            ]
-        );
+    fn health_filter_marks_zero_dead_and_keeps_unknown_alive() {
+        assert!(!health_alive(true, 0));
+        assert!(!health_alive(true, -5));
+        assert!(health_alive(true, 30));
+        assert!(health_alive(true, 100));
+        // Missing health component or corrupt/implausible value -> unknown.
+        assert!(health_alive(false, 0));
+        assert!(health_alive(true, 999_999));
+        assert!(health_alive(true, i32::MIN));
     }
 
     #[test]
-    fn missing_team_ids_fall_back_to_enemy() {
-        let teams = [None, None, None];
-        let (use_teams, roles) = classify_teams(&teams, Some(1));
-        assert!(!use_teams);
-        assert_eq!(
-            roles,
-            vec![PlayerRole::Enemy, PlayerRole::Local, PlayerRole::Enemy]
-        );
+    fn bounds_samples_cover_centre_and_edges() {
+        let samples = bounds_samples([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]);
+        assert_eq!(samples[0], [1.0, 2.0, 3.0]);
+        assert_eq!(samples[1], [1.0, 4.0, 3.0]);
+        assert_eq!(samples[2], [1.0, 0.0, 3.0]);
+        assert!((samples[3][0] - 2.2).abs() < 1e-6);
+        assert!((samples[4][0] + 0.2).abs() < 1e-6);
+        assert!(samples.iter().all(|p| p[1] == 2.0 || p[0] == 1.0));
     }
 
     #[test]
-    fn visible_always_uses_green() {
-        assert_eq!(
-            choose_material(PlayerRole::Enemy, true),
-            MaterialChoice::Visible
-        );
-        assert_eq!(
-            choose_material(PlayerRole::Team, true),
-            MaterialChoice::Visible
-        );
-        assert_eq!(
-            choose_material(PlayerRole::Enemy, false),
-            MaterialChoice::Enemy
-        );
-        assert_eq!(
-            choose_material(PlayerRole::Team, false),
-            MaterialChoice::Team
-        );
-        assert_eq!(
-            choose_material(PlayerRole::Local, false),
-            MaterialChoice::Enemy
-        );
+    fn debounce_requires_two_in_sight_samples_but_hides_immediately() {
+        let mut state = (false, 0);
+        assert!(!stable_visibility_step(&mut state, false));
+        // First clear sample: still occluded (red), second: in sight (green).
+        assert!(!stable_visibility_step(&mut state, true));
+        assert!(stable_visibility_step(&mut state, true));
+        // One blocked sample flips straight back to occluded (red).
+        assert!(!stable_visibility_step(&mut state, false));
+        assert!(!stable_visibility_step(&mut state, true));
+        assert!(stable_visibility_step(&mut state, true));
+    }
+
+    #[test]
+    fn visibility_picks_in_sight_material_only_when_visible() {
+        let red = 0x1000usize as *mut c_void;
+        let green = 0x2000usize as *mut c_void;
+        assert_eq!(pick_material(true, red, green), green);
+        assert_eq!(pick_material(false, red, green), red);
     }
 }

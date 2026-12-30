@@ -18,9 +18,9 @@ offsets and pointer chains: [`docs/FINDINGS.md`](docs/FINDINGS.md).
 
 An optional companion **CHAMS** helper lives in [`chams/`](chams) and is documented in
 [`docs/CHAMS.md`](docs/CHAMS.md): an in-process Rust cdylib that uses the validated
-IL2CPP API table to colour player models through walls (red when occluded, blue for
-occluded teammates, green when in line of sight), running on the Unity main thread
-via a `GameClient.Update` trampoline.
+IL2CPP API table to colour non-local player models part by part — green for parts in
+line of sight, red through walls for parts behind geometry — running on the Unity main
+thread via a `GameClient.Update` trampoline.
 
 ## Build
 

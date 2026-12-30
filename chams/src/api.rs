@@ -37,8 +37,8 @@ const IDX_CLASS_GET_NAME: usize = 48;
 const IDX_CLASS_GET_PARENT: usize = 51;
 const IDX_CLASS_GET_TYPE: usize = 63;
 const IDX_DOMAIN_GET: usize = 75;
-const IDX_GCHANDLE_NEW: usize = 120;
 const IDX_DOMAIN_GET_ASSEMBLIES: usize = 77;
+const IDX_GCHANDLE_NEW: usize = 120;
 const IDX_OBJECT_NEW: usize = 158;
 const IDX_RUNTIME_INVOKE: usize = 168;
 const IDX_STRING_NEW: usize = 176;
@@ -61,9 +61,9 @@ pub const API_CHECKS: &[(usize, usize)] = &[
     (IDX_CLASS_GET_NAME, GA_CLASS_GET_NAME_RVA),
     (IDX_CLASS_GET_PARENT, GA_CLASS_GET_PARENT_RVA),
     (IDX_CLASS_GET_TYPE, GA_CLASS_GET_TYPE_RVA),
-    (IDX_GCHANDLE_NEW, GA_GCHANDLE_NEW_RVA),
     (IDX_DOMAIN_GET, GA_DOMAIN_GET_RVA),
     (IDX_DOMAIN_GET_ASSEMBLIES, GA_DOMAIN_GET_ASSEMBLIES_RVA),
+    (IDX_GCHANDLE_NEW, GA_GCHANDLE_NEW_RVA),
     (IDX_OBJECT_NEW, GA_OBJECT_NEW_RVA),
     (IDX_RUNTIME_INVOKE, GA_RUNTIME_INVOKE_RVA),
     (IDX_STRING_NEW, GA_STRING_NEW_RVA),
@@ -98,7 +98,9 @@ type FnStringNew = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type FnClassFromName =
     unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> *mut c_void;
 type FnClassGetByName = unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> *mut c_void;
-type FnGcHandleNew = unsafe extern "C" fn(*mut c_void, c_int) -> u32;
+/// `Il2CppGCHandle` is a pointer-sized tagged handle (low bit marks weak refs).
+/// The `pinned` flag is passed as an integer so the upper register bits are zero.
+type FnGcHandleNew = unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void;
 type FnRuntimeInvoke = unsafe extern "C" fn(
     *mut c_void,
     *mut c_void,
