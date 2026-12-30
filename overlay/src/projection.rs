@@ -99,14 +99,15 @@ impl Camera {
     }
 }
 
-/// Height offset from `PlayerRoot` position to the aim point. Live evidence:
-/// `_lastMyPositionSpectatorHeard` is reported at eye/head height (~1.54 m above
-/// the floor), not at the feet, so the aim point is the root position itself.
-pub const AIM_HEIGHT: f32 = 0.0;
-/// Player eye height above the feet (root y = floor y + EYE_HEIGHT).
+/// Player eye/head height above the feet (root y = floor y + EYE_HEIGHT).
+/// Used for the ESP box top and head marker.
 pub const EYE_HEIGHT: f32 = 1.54;
 /// Extra height above the eye to cover the top of the head for ESP boxes.
 pub const HEAD_TOP: f32 = 0.02;
+/// Aim point height above the feet: centre of the chest / upper torso, so the
+/// aimbot targets body shots instead of the head. Full character height is
+/// ~1.70 m, so 1.20 m sits at chest/sternum level (head starts around 1.50 m).
+pub const CHEST_HEIGHT: f32 = 1.20;
 
 #[cfg(test)]
 mod tests {

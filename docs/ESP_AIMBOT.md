@@ -71,9 +71,12 @@ The aimbot only engages while aiming down sights: it reads the local player's
 `CameraController._adsPercent` (`CameraController+0x130`, 0 hip-fire .. 1 fully
 ADS) and requires it to be at least `/tmp/cmaim_ads_min`. When engaged it picks
 the alive enemy **closest to the crosshair** (smallest angle from the camera
-forward vector within `fov`) and moves the mouse toward the head point using
-`XTestFakeRelativeMotionEvent`, scaled by `smooth` and `sens` (aims directly at
-the target yaw/pitch error, so it does not depend on FOV/screen resolution).
+forward vector within `fov`) and moves the mouse toward the **centre of the chest**
+(`feet + 1.20 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
+`smooth` and `sens` (aims directly at the target yaw/pitch error, so it does not
+depend on FOV/screen resolution). The ESP box top / head marker still use the
+head point (`feet + 1.54 m`, `EYE_HEIGHT`), so the crosshair sits on the chest
+while the head marker is visibly above it.
 
 ## Projection assumptions
 
@@ -95,8 +98,10 @@ the target yaw/pitch error, so it does not depend on FOV/screen resolution).
   publishes `/tmp/cm_players_state.txt` (~30 Hz live); `cmaim` matches entries by
   `PlayerRoot` pointer and overrides the network positions. Box top is
   `feet + 1.54 m` (`EYE_HEIGHT`) plus `0.02 m` (`HEAD_TOP`); feet are the
-  Transform position. The aim target is `feet + 1.54 m` (`EYE_HEIGHT + AIM_HEIGHT`).
-  Without the chams file, `cmaim` falls back to the root network field.
+  Transform position. The aim target is `feet + 1.20 m` (`CHEST_HEIGHT`, centre of
+  the upper torso); the ESP box top and head marker use `feet + 1.54 m`
+  (`EYE_HEIGHT`) plus `HEAD_TOP`. Without the chams file, `cmaim` falls back to
+  the root network field.
 - **Visibility (`chams` red/green):** linecasts use the real render camera position
   (`render_camera_pose`), not `_targetPos`/the local network position.
 - **View angles:** `CameraController._previousWorldRotation` (`+0x114`, Euler
@@ -115,8 +120,8 @@ via IL2CPP (future work).
 - The external overlay depends on the injected `chams` helper to publish fresh
   camera and Transform positions; without it the fallback positions are stale and
   ESP/aim will drift.
-- Aim target uses Transform feet + constant height rather than a bone/hitbox
-  component; head height offsets may vary by stance.
+- Aim target uses Transform feet + constant chest height (1.20 m) rather than a
+  bone/hitbox component; chest offsets may vary slightly by stance/crouch.
 - No anti-cheat evasion is implemented; offsets and class names are specific to
   this Combat Master Linux build.
 
@@ -150,16 +155,17 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
 - **ADS gate:** holding right mouse (`xdotool mousedown 3`) changed
   `local_ads=0.000 -> 1.000` and `fov=60.00 -> 40.04`; releasing reset to hip-fire
   values. The aimbot only runs when `local_ads >= /tmp/cmaim_ads_min`.
-- **Closest-to-crosshair aim (clean build):** capture `a1` (`frame=3630`):
-  `cam=(33.973,-3.184,-60.897) yaw=138.46 pitch=0.13 fov=40.04 local_ads=1.000`;
-  alive enemy `#2` was the closest-to-crosshair target at `ang=9.0°
-  head=(644,333)` (others 42°/53°+), and the aimbot moved the camera to
-  `a2` (`frame=3672`): `yaw=126.16 pitch=-9.39 fov=40.00 local_ads=1.000`, target
-  `#2 ang=3.1° head=(739,422)` while both players were moving. Screenshot `a2.png`
-  shows the enemy silhouette at the crosshair and the in-game kill feed
-  `CLEAR KILL — ONE SHOT, ONE KILL +125 XP`, confirming live engagement and hit.
-  Earlier aim runs against stationary targets converged to `ang≈0.2–0.4°`
-  (`head=(793,447)`/`(804,453)` against the `(800,450)` crosshair).
+- **Closest-to-crosshair aim / ADS default-on:** holding right mouse now engages
+  automatically while `/tmp/cmaim_enabled` exists (no `/tmp/cmaim_aim` needed).
+  With `/tmp/cmaim_aim_off` absent, live state showed the closest target `#8` at
+  `ang=2.3° head=(756,428)` moving the camera to `ang=0.4° head=(792,449)` against
+  the `(800,450)` crosshair; an earlier clean-build aim capture (`a2.png`) scored
+  `CLEAR KILL — ONE SHOT, ONE KILL +125 XP` while targeting the enemy.
+- **Chest-centre aim point:** after decoupling the aim point from the ESP head
+  point, live ADS state (e.g. `frame=1560`, target `#1`) projected
+  `head=(873,440)`, `feet=(873,487)`, `aim=(873,451)` — the crosshair height
+  `(y≈450)` sits on the chest point (1.20 m above feet), ~11 px below the head
+  marker, while targeting uses the chest point (`aim_ang`).
 - **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 8 cmaim
   (5 aim + 3 state-parser) tests; `make lint` and `make build` pass on the final
   workspace.

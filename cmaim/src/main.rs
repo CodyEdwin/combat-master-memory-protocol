@@ -26,7 +26,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT, EYE_HEIGHT, HEAD_TOP};
+use cmoverlay::projection::{Camera, Vec3, CHEST_HEIGHT, EYE_HEIGHT, HEAD_TOP};
 use cmread::mem::{LiveMem, Memory};
 use cmread::procfs::discover_pid;
 
@@ -126,8 +126,9 @@ fn apply_actual_positions(players: &mut [PlayerTarget]) {
     for p in players.iter_mut() {
         if let Some(&pos) = map.get(&p.root) {
             p.pos = pos;
-            p.head = Vec3::new(pos.x, pos.y + EYE_HEIGHT + AIM_HEIGHT, pos.z);
             p.feet = pos;
+            p.head = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
+            p.aim = Vec3::new(pos.x, pos.y + CHEST_HEIGHT, pos.z);
         }
     }
 }
@@ -283,13 +284,15 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
         } else {
             0.0
         };
+        let feet_y = pos[1] - EYE_HEIGHT;
         out.push(PlayerTarget {
             root,
             is_local,
             pos: Vec3::new(pos[0], pos[1], pos[2]),
             hp,
-            head: Vec3::new(pos[0], pos[1] + AIM_HEIGHT, pos[2]),
-            feet: Vec3::new(pos[0], pos[1] - EYE_HEIGHT, pos[2]),
+            head: Vec3::new(pos[0], pos[1], pos[2]),
+            feet: Vec3::new(pos[0], feet_y, pos[2]),
+            aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
             ads,
         });
     }
@@ -303,8 +306,11 @@ struct PlayerTarget {
     is_local: bool,
     pos: Vec3,
     hp: i32,
+    /// Head point: ESP box top / head marker (feet + EYE_HEIGHT).
     head: Vec3,
     feet: Vec3,
+    /// Aim point: centre of the chest (feet + CHEST_HEIGHT).
+    aim: Vec3,
     /// Local camera ADS 0..1 (only meaningful on the local player).
     ads: f32,
 }
@@ -456,7 +462,7 @@ fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInp
     let candidates: Vec<aim::AimCandidate> = targets
         .iter()
         .map(|t| aim::AimCandidate {
-            head: t.head,
+            aim: t.aim,
             alive: t.hp > 0,
             is_local: t.is_local,
         })
@@ -464,7 +470,7 @@ fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInp
     let Some(idx) = aim::select_target(cam, &candidates, fov) else {
         return;
     };
-    let (dx, dy) = aim::mouse_delta(cam, targets[idx].head, smooth, sens);
+    let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
     if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
             unsafe {
@@ -594,16 +600,19 @@ fn main() {
             for (i, p) in players.iter().enumerate() {
                 let sp = cam.project(p.head);
                 let fp = cam.project(p.feet);
+                let ap = cam.project(p.aim);
                 state.push_str(&format!(
-                    "#{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} head={:?} feet={:?}\n",
+                    "#{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} aim_ang={:.1} head={:?} feet={:?} aim={:?}\n",
                     p.is_local,
                     p.hp,
                     p.pos.x,
                     p.pos.y,
                     p.pos.z,
                     cam.angle_deg(p.head),
+                    cam.angle_deg(p.aim),
                     sp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
                     fp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                    ap.map(|s| (s.x.round() as i32, s.y.round() as i32)),
                 ));
             }
             let _ = fs::write("/tmp/cmaim_state.txt", state);

@@ -6,7 +6,7 @@ use cmoverlay::projection::{Camera, Vec3};
 
 #[derive(Debug, Clone, Copy)]
 pub struct AimCandidate {
-    pub head: Vec3,
+    pub aim: Vec3,
     pub alive: bool,
     pub is_local: bool,
 }
@@ -16,7 +16,7 @@ pub fn should_engage(ads_percent: f32, min_ads: f32) -> bool {
     ads_percent.is_finite() && ads_percent >= min_ads
 }
 
-/// Pick the alive non-local candidate within `fov_deg` whose head direction
+/// Pick the alive non-local candidate within `fov_deg` whose aim point (chest)
 /// has the smallest angle to the camera forward vector (closest to crosshair).
 pub fn select_target(cam: &Camera, candidates: &[AimCandidate], fov_deg: f32) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
@@ -24,7 +24,7 @@ pub fn select_target(cam: &Camera, candidates: &[AimCandidate], fov_deg: f32) ->
         if c.is_local || !c.alive {
             continue;
         }
-        let ang = cam.angle_deg(c.head);
+        let ang = cam.angle_deg(c.aim);
         if ang <= fov_deg && best.map(|(_, b)| ang < b).unwrap_or(true) {
             best = Some((i, ang));
         }
@@ -96,17 +96,17 @@ mod tests {
         let c = cam(0.0); // looking +Z
         let cands = [
             AimCandidate {
-                head: Vec3::new(10.0, 0.0, 10.0),
+                aim: Vec3::new(10.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             }, // 45deg
             AimCandidate {
-                head: Vec3::new(1.0, 0.0, 10.0),
+                aim: Vec3::new(1.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             }, // ~5.7deg
             AimCandidate {
-                head: Vec3::new(-2.0, 0.0, 10.0),
+                aim: Vec3::new(-2.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             }, // ~11.3deg
@@ -120,22 +120,22 @@ mod tests {
         let c = cam(0.0);
         let cands = [
             AimCandidate {
-                head: Vec3::new(0.0, 0.0, 10.0),
+                aim: Vec3::new(0.0, 0.0, 10.0),
                 alive: true,
                 is_local: true,
             },
             AimCandidate {
-                head: Vec3::new(0.0, 0.0, 9.0),
+                aim: Vec3::new(0.0, 0.0, 9.0),
                 alive: false,
                 is_local: false,
             },
             AimCandidate {
-                head: Vec3::new(0.0, 0.0, -10.0),
+                aim: Vec3::new(0.0, 0.0, -10.0),
                 alive: true,
                 is_local: false,
             },
             AimCandidate {
-                head: Vec3::new(1.0, 0.0, 10.0),
+                aim: Vec3::new(1.0, 0.0, 10.0),
                 alive: true,
                 is_local: false,
             },
