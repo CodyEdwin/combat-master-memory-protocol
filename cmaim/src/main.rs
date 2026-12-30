@@ -510,7 +510,7 @@ fn aim_step(
     targets: &[PlayerTarget],
     input: &mut Option<x11::XInput>,
     locked: &mut Option<u64>,
-) {
+) -> Option<(u64, i32, i32)> {
     let local_ads = targets
         .iter()
         .find(|t| t.is_local)
@@ -519,7 +519,7 @@ fn aim_step(
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
     if !aim::should_engage(local_ads, ads_min) {
         *locked = None;
-        return;
+        return None;
     }
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
     let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
@@ -537,7 +537,7 @@ fn aim_step(
         aim::select_target_locked(cam, &candidates, fov, *locked, aim::SWITCH_MARGIN_DEG)
     else {
         *locked = None;
-        return;
+        return None;
     };
     *locked = Some(candidates[idx].id);
     let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
@@ -548,6 +548,7 @@ fn aim_step(
             }
         }
     }
+    Some((targets[idx].root, dx, dy))
 }
 
 fn main() {
@@ -665,41 +666,6 @@ fn main() {
             }
             overlay.flush();
         }
-        let debug_state = exists("/tmp/cmaim_state_on");
-        if debug_state && frame % 3 == 0 {
-            let local = players.iter().find(|p| p.is_local);
-            let mut state = format!(
-                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} players={}\n",
-                frame,
-                cam.pos.x,
-                cam.pos.y,
-                cam.pos.z,
-                cam.yaw_deg,
-                cam.pitch_deg,
-                cam.fov_deg,
-                local.map(|p| p.ads).unwrap_or(0.0),
-                players.len()
-            );
-            for (i, p) in players.iter().enumerate() {
-                let sp = cam.project(p.head);
-                let fp = cam.project(p.feet);
-                let ap = cam.project(p.aim);
-                state.push_str(&format!(
-                    "#{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} aim_ang={:.1} head={:?} feet={:?} aim={:?}\n",
-                    p.is_local,
-                    p.hp,
-                    p.pos.x,
-                    p.pos.y,
-                    p.pos.z,
-                    cam.angle_deg(p.head),
-                    cam.angle_deg(p.aim),
-                    sp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
-                    fp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
-                    ap.map(|s| (s.x.round() as i32, s.y.round() as i32)),
-                ));
-            }
-            let _ = fs::write("/tmp/cmaim_state.txt", state);
-        }
         if local_alive && cam_valid {
             let local_ads = players
                 .iter()
@@ -738,12 +704,50 @@ fn main() {
             ads_via_mouse = false;
         }
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
+        let mut aim_dbg: Option<(u64, i32, i32)> = None;
         if aim_enabled {
             if input.is_some() {
-                aim_step(&cam, &players, &mut input, &mut aim_lock);
+                aim_dbg = aim_step(&cam, &players, &mut input, &mut aim_lock);
             }
         } else {
             aim_lock = None;
+        }
+        let debug_state = exists("/tmp/cmaim_state_on");
+        if debug_state && frame % 3 == 0 {
+            let local = players.iter().find(|p| p.is_local);
+            let mut state = format!(
+                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} players={} aim={:?} lock={:?}\n",
+                frame,
+                cam.pos.x,
+                cam.pos.y,
+                cam.pos.z,
+                cam.yaw_deg,
+                cam.pitch_deg,
+                cam.fov_deg,
+                local.map(|p| p.ads).unwrap_or(0.0),
+                players.len(),
+                aim_dbg,
+                aim_lock
+            );
+            for (i, p) in players.iter().enumerate() {
+                let sp = cam.project(p.head);
+                let fp = cam.project(p.feet);
+                let ap = cam.project(p.aim);
+                state.push_str(&format!(
+                    "#{i} local={} hp={} pos=({:.2},{:.2},{:.2}) ang={:.1} aim_ang={:.1} head={:?} feet={:?} aim={:?}\n",
+                    p.is_local,
+                    p.hp,
+                    p.pos.x,
+                    p.pos.y,
+                    p.pos.z,
+                    cam.angle_deg(p.head),
+                    cam.angle_deg(p.aim),
+                    sp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                    fp.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                    ap.map(|s| (s.x.round() as i32, s.y.round() as i32)),
+                ));
+            }
+            let _ = fs::write("/tmp/cmaim_state.txt", state);
         }
         if debug_state && frame % 180 == 0 {
             let local = players
