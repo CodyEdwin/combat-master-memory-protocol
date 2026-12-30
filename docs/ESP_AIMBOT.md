@@ -8,6 +8,7 @@ overlay/src/lib.rs        pure-Rust X11 ARGB visual + XRender click-through over
 overlay/src/projection.rs world→screen pinhole projection
 cmaim/src/main.rs         memory readers, ESP loop, selftest, state file consumers
 cmaim/src/aim.rs          pure aim math: ADS gate, closest-to-crosshair selection, mouse delta
+cmaim/src/radar.rs        pure 2D radar math: camera-relative rotation, range clamp, rim projection
 cmaim/src/x11.rs          X11/XTest relative mouse motion
 ```
 
@@ -58,7 +59,11 @@ window has an empty XShape input region so it stays click-through.
 
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, scaled by `_lastKnowHealth`), head marker
-(yellow) and a tracer line from screen centre. Local player and dead players
+(yellow) and a tracer line from screen centre. It also draws a **top-left radar**
+(`190x190` semi-transparent ARGB panel at `20,20`) rotated with camera yaw so
+"up" is where the player is looking: green dot is the local player at the centre,
+red squares are alive enemies around them up to `60 m` away (far enemies are
+clamped to the rim and drawn dimmer). Local player and dead players
 (`_lastKnowHealth <= 0`) are skipped, and when the local player is dead/respawning
 or the camera position is zero/unspawned, drawing and aimbot are suppressed so no
 bogus boxes appear over the death screen. The local player is identified solely
@@ -123,6 +128,9 @@ via IL2CPP (future work).
   ESP/aim will drift.
 - Aim target uses Transform feet + constant chest height (1.20 m) rather than a
   bone/hitbox component; chest offsets may vary slightly by stance/crouch.
+- Radar is a top-down 2D view (no elevation), so enemies above/below the player
+  share the same XZ direction; the range is 60 m and enemies beyond that clamp to
+  the rim.
 - No anti-cheat evasion is implemented; offsets and class names are specific to
   this Combat Master Linux build.
 
@@ -167,6 +175,10 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   `head=(873,440)`, `feet=(873,487)`, `aim=(873,451)` — the crosshair height
   `(y≈450)` sits on the chest point (1.20 m above feet), ~11 px below the head
   marker, while targeting uses the chest point (`aim_ang`).
-- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 8 cmaim
-  (5 aim + 3 state-parser) tests; `make lint` and `make build` pass on the final
-  workspace.
+- **Radar:** synchronized live capture (`radar2.png`, `frame=10215`,
+  `yaw=-57.58`, local alive) shows the top-left radar overlay: green local dot at
+  centre, 3 alive enemies as red dots around it, dead players skipped, with the
+  game scene visible through the translucent panel.
+- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 13 cmaim
+  (5 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
+  the final workspace.

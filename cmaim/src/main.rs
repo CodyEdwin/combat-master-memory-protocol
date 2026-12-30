@@ -19,6 +19,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod aim;
+mod radar;
 mod x11;
 
 use std::fs;
@@ -45,6 +46,16 @@ const COL_TEAM: u32 = 0x40A0FF;
 const COL_HEALTH: u32 = 0x40FF40;
 const COL_HEAD: u32 = 0xFFFF40;
 const COL_TRACER: u32 = 0xFFFFFF;
+
+const RADAR_X: i32 = 20;
+const RADAR_Y: i32 = 20;
+const RADAR_SIZE: i32 = 190;
+const RADAR_RADIUS: f32 = 84.0;
+const COL_RADAR_BG: u32 = 0x0A0E12;
+const COL_RADAR_BORDER: u32 = 0x8A8F98;
+const COL_RADAR_LOCAL: u32 = 0x40FF80;
+const COL_RADAR_ENEMY: u32 = 0xFF3030;
+const COL_RADAR_ENEMY_FAR: u32 = 0x9A3030;
 
 #[derive(Default)]
 #[allow(dead_code)]
@@ -446,6 +457,58 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
     }
 }
 
+fn draw_radar(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTarget]) {
+    let Some(local) = targets.iter().find(|t| t.is_local) else {
+        return;
+    };
+    let cx = (RADAR_X + RADAR_SIZE / 2) as f32;
+    let cy = (RADAR_Y + RADAR_SIZE / 2) as f32;
+    unsafe {
+        overlay.draw_rect_alpha(RADAR_X, RADAR_Y, RADAR_SIZE, RADAR_SIZE, COL_RADAR_BG, 0.58);
+        overlay.draw_rect(
+            RADAR_X,
+            RADAR_Y,
+            RADAR_SIZE,
+            RADAR_SIZE,
+            COL_RADAR_BORDER,
+            false,
+        );
+        // Local player at the centre.
+        overlay.draw_rect(cx as i32 - 2, cy as i32 - 2, 5, 5, COL_RADAR_LOCAL, true);
+    }
+    for t in targets {
+        if t.is_local || t.hp <= 0 {
+            continue;
+        }
+        let Some(p) = radar::project(
+            local.pos,
+            t.pos,
+            cam.yaw_deg,
+            cx,
+            cy,
+            RADAR_RADIUS,
+            radar::RADAR_RANGE_M,
+        ) else {
+            continue;
+        };
+        let color = if p.clamped {
+            COL_RADAR_ENEMY_FAR
+        } else {
+            COL_RADAR_ENEMY
+        };
+        unsafe {
+            overlay.draw_rect(
+                p.x.round() as i32 - 3,
+                p.y.round() as i32 - 3,
+                6,
+                6,
+                color,
+                true,
+            );
+        }
+    }
+}
+
 fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInput>) {
     let local_ads = targets
         .iter()
@@ -579,6 +642,7 @@ fn main() {
             overlay.clear();
             if local_alive && cam_valid {
                 draw_esp(&mut overlay, &cam, &players);
+                draw_radar(&mut overlay, &cam, &players);
             }
             overlay.flush();
         }

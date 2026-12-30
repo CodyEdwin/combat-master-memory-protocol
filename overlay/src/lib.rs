@@ -511,6 +511,38 @@ impl Overlay {
         }
     }
 
+    /// Draw a filled rectangle with RGB color and opacity `alpha` (0..=1).
+    pub unsafe fn draw_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32, alpha: f32) {
+        if !self.argb || w <= 0 || h <= 0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.0 {
+            return;
+        }
+        let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+        let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+        let b = (rgb & 0xFF) as f32 / 255.0;
+        // Premultiplied 16-bit XRender color.
+        let mut color = XRenderColor {
+            red: (r * a * 65535.0).round() as u16,
+            green: (g * a * 65535.0).round() as u16,
+            blue: (b * a * 65535.0).round() as u16,
+            alpha: (a * 65535.0).round() as u16,
+        };
+        XRenderFillRectangle(
+            self.display,
+            PictOpOver,
+            self.picture,
+            &mut color,
+            x,
+            y,
+            w as c_uint,
+            h as c_uint,
+        );
+        self.last_rects.push((x, y, w, h));
+    }
+
     /// Draw a filled rectangle with an opaque RGB color.
     pub unsafe fn draw_rect(&mut self, x: i32, y: i32, w: i32, h: i32, rgb: u32, filled: bool) {
         if !self.argb || w <= 0 || h <= 0 {
