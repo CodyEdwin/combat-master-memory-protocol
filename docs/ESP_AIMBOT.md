@@ -35,15 +35,20 @@ sudo ./cmaim/target/release/cmaim --pid "$(tr -d '\0' < "/home/reich/.local/shar
 | `/tmp/cmaim_fov` | target FOV cone in degrees (default `25`) |
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `4.0`) |
+| `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
 
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, width scaled by `_lastKnowHealth`), head
 marker (yellow) and a tracer line from screen centre. Local player and dead
 players (`_lastKnowHealth <= 0`) are skipped.
 
-The aimbot selects the nearest-angle alive enemy within `fov` and moves the
-mouse toward the head point (`PlayerRoot position + 1.45 m`) using
-`XTestFakeRelativeMotionEvent`, scaled by `smooth` and `sens`.
+The aimbot only engages while aiming down sights: it reads the local player's
+`CameraController._adsPercent` (`CameraController+0x130`, 0 hip-fire .. 1 fully
+ADS) and requires it to be at least `/tmp/cmaim_ads_min`. When engaged it picks
+the alive enemy **closest to the crosshair** (smallest angle from the camera
+forward vector within `fov`) and moves the mouse toward the head point
+(`PlayerRoot position + 1.45 m`) using `XTestFakeRelativeMotionEvent`, scaled by
+`smooth` and `sens`.
 
 ## Projection assumptions
 

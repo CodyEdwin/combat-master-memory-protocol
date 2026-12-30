@@ -37,6 +37,8 @@ const OFF_CAMERA_TARGET_POS: u64 = 0x1f0;
 const OFF_CAMERA_TARGET_ROT: u64 = 0x1fc;
 const OFF_CAMERA_FOV: u64 = 0x248;
 const OFF_CAMERA_WORLD_ROT: u64 = 0x114;
+/// CameraController._adsPercent (0.0 hip fire .. 1.0 fully aimed down sights).
+const OFF_CAMERA_ADS_PERCENT: u64 = 0x130;
 
 const COL_ENEMY: u32 = 0xFF4040;
 const COL_TEAM: u32 = 0x40A0FF;
@@ -156,13 +158,28 @@ fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<
         } else {
             0
         };
+        let is_local = root == my_player;
+        let ads = if is_local {
+            let cam_ptr = mem
+                .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
+                .unwrap_or(0);
+            if cam_ptr != 0 {
+                mem.read_f32(cam_ptr + OFF_CAMERA_ADS_PERCENT)
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         out.push(PlayerTarget {
             root,
-            is_local: root == my_player,
+            is_local,
             pos: Vec3::new(pos[0], pos[1], pos[2]),
             hp,
             head: Vec3::new(pos[0], pos[1] + AIM_HEIGHT, pos[2]),
             feet: Vec3::new(pos[0], pos[1], pos[2]),
+            ads,
         });
     }
     out
@@ -177,6 +194,8 @@ struct PlayerTarget {
     hp: i32,
     head: Vec3,
     feet: Vec3,
+    /// Local camera ADS 0..1 (only meaningful on the local player).
+    ads: f32,
 }
 
 struct LiveGame {
@@ -296,6 +315,17 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
 }
 
 fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInput>) {
+    // Only engage while aiming down sights: local PlayerRoot._cameraController.
+    // _adsPercent (> threshold) or fallback WeaponBase._adsPercent.
+    let local_ads = targets
+        .iter()
+        .find(|t| t.is_local)
+        .map(|t| t.ads)
+        .unwrap_or(0.0);
+    let ads_threshold = read_f32("/tmp/cmaim_ads_min", 0.1);
+    if local_ads < ads_threshold {
+        return;
+    }
     let fov_lim = read_f32("/tmp/cmaim_fov", 25.0);
     let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
     let sens = read_f32("/tmp/cmaim_sens", 4.0).max(0.05);
@@ -304,6 +334,8 @@ fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInp
         if t.is_local || t.hp <= 0 {
             continue;
         }
+        // Score by angular distance to the crosshair/forward ray: the smallest
+        // angle is the player closest to the line of sight.
         let ang = cam.angle_deg(t.head);
         if ang <= fov_lim && best.map(|(_, b)| ang < b).unwrap_or(true) {
             best = Some((t, ang));
