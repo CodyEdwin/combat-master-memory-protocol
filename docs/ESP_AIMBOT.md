@@ -73,16 +73,17 @@ some match modes (at one point every player was marked local, disabling ESP/aim)
 A debug snapshot is logged every 3 s and the latest per-frame snapshot is written
 to `/tmp/cmaim_state.txt` for validation.
 
-The aimbot only engages while **normal ADS is actively held**: it reads the local
-`PlayerRoot._playerArming` (`PlayerRoot+0xA8`) → `PlayerArming.IsWantAdsInput`
-(`+0x580`) and requires it to be true, requires
-`IsWantCantedAdsInput` (`+0x581`) to be false, and also requires
-`CameraController._adsPercent` (`CameraController+0x130`, 0 hip-fire .. 1 fully
-ADS) to be at least `/tmp/cmaim_ads_min`. Canted ADS (the separate canted-sight
-input, bound to Mouse 4 / double-tap on controller in the game) does **not**
-engage the aimbot, and releasing the normal ADS trigger disengages immediately
-even if the game's ADS animation is still decaying or canted ADS is active.
-`cmaim` never synthesizes mouse button input. When engaged it picks the alive
+The aimbot only engages while the **ADS trigger/button is actively held**: the
+physical ADS input must be held — either `PlayerArming.IsWantAdsInput`
+(`PlayerRoot+0xA8` → `+0x580`), the Xbox left trigger read directly from evdev
+(`ABS_Z` via `/dev/input/by-id/*event-joystick`), or the X11 right mouse button
+mask. For normal ADS, `CameraController._adsPercent` (`CameraController+0x130`,
+0 hip-fire .. 1 fully ADS) must also be at least `/tmp/cmaim_ads_min`; for canted
+ADS (`PlayerArming.IsWantCantedAdsInput` at `+0x581`) the trigger hold alone
+engages because canted ADS does not raise the camera ADS zoom. Canted stance
+alone (trigger up) never engages, and releasing the trigger disengages
+immediately even if the game's ADS animation is still decaying. `cmaim` never
+synthesizes mouse button input. When engaged it picks the alive
 enemy **closest to the crosshair** (smallest angle from the camera forward vector
 within `fov`) and moves the mouse toward the **centre of the chest**
 (`feet + 1.20 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
@@ -194,12 +195,14 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
 - **Aim target lock:** unit-tested `select_target_locked`: a locked target is
   kept unless a different enemy is at least `4°` closer to the crosshair, and
   the lock drops when the target dies or leaves the FOV.
-- **Normal ADS hold / canted ADS gate:** live state in the private match showed
-  canted input active (`canted=true want_ads=false local_ads=0.000`) with
-  `aim=None`; holding normal ADS (`want_ads=true canted=false`, `local_ads`
-  rising `0.142 → 1.000`) gave `aim=Some((target, dx, dy))` and target lock;
-  releasing normal ADS (`want_ads=false`) immediately set `aim=None` even while
-  the game's ADS percent was still decaying (`local_ads=0.503`).
-- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 15 cmaim
-  (7 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
-  the final workspace.
+- **ADS hold / canted stance gate:** live state in the private match showed
+  normal ADS hold (`want_ads=true canted=false`, `local_ads` rising
+  `0.275 → 1.000`, target `#8` pulled from `3.9°` to `0.2°`) with
+  `aim=Some((target, dx, dy))` and target lock; releasing (`want_ads=false`,
+  `local_ads=0.503` still decaying) immediately gave `aim=None`. Canted stance
+  alone (`canted=true want_ads=false local_ads=0.000`) gave `aim=None`, while
+  holding the ADS trigger in canted stance (`canted=true`, physical `pad=true`,
+  `local_ads` rising) engages via the evdev trigger gate.
+- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 16 cmaim
+  (7 aim + 3 state-parser + 5 radar + 1 gamepad) tests; `make lint` and
+  `make build` pass on the final workspace.

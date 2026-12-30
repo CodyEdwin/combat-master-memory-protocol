@@ -22,17 +22,18 @@ pub fn should_engage(ads_percent: f32, min_ads: f32) -> bool {
     ads_percent.is_finite() && ads_percent >= min_ads
 }
 
-/// Engage only while the normal ADS input is held and the game is actually
-/// aiming down sights. Canted ADS (`IsWantCantedAdsInput`) must not engage the
-/// aimbot, and releasing normal ADS disengages immediately even if the game's
-/// ADS animation is still decaying or canted ADS is active.
+/// Engage only while the ADS trigger/button is held. Normal ADS requires the
+/// game's `_adsPercent` to reach `min_ads`; canted ADS (`canted_active`) also
+/// engages while the trigger is held even though it does not raise the camera
+/// ADS zoom. Releasing the trigger disengages immediately; canted stance alone
+/// (trigger up) never engages.
 pub fn should_engage_held(
     ads_percent: f32,
     min_ads: f32,
-    want_ads_input: bool,
-    want_canted_ads_input: bool,
+    trigger_held: bool,
+    canted_active: bool,
 ) -> bool {
-    want_ads_input && !want_canted_ads_input && should_engage(ads_percent, min_ads)
+    trigger_held && (canted_active || should_engage(ads_percent, min_ads))
 }
 
 /// Pick the alive non-local candidate within `fov_deg` whose aim point (chest)
@@ -157,12 +158,18 @@ mod tests {
     }
 
     #[test]
-    fn ads_gate_requires_normal_ads_held_not_canted() {
+    fn ads_gate_requires_ads_trigger_held() {
+        // Normal ADS held and zoomed.
         assert!(should_engage_held(1.0, 0.1, true, false));
-        assert!(!should_engage_held(1.0, 0.1, false, false)); // released
-        assert!(!should_engage_held(1.0, 0.1, true, true)); // canted
-        assert!(!should_engage_held(1.0, 0.1, false, true)); // canted only
-        assert!(!should_engage_held(0.05, 0.1, true, false)); // not ADS yet
+        // Normal ADS trigger held but not zoomed yet.
+        assert!(!should_engage_held(0.05, 0.1, true, false));
+        // Canted ADS held (no camera zoom).
+        assert!(should_engage_held(0.0, 0.1, true, true));
+        // Canted stance idle / trigger released.
+        assert!(!should_engage_held(0.0, 0.1, false, true));
+        // Released while ADS percent still decaying.
+        assert!(!should_engage_held(0.5, 0.1, false, false));
+        assert!(!should_engage_held(0.5, 0.1, false, true));
     }
 
     #[test]

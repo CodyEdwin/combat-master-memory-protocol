@@ -19,6 +19,7 @@
 #![allow(dead_code, unused_imports)]
 
 mod aim;
+mod gamepad;
 mod radar;
 mod x11;
 
@@ -528,13 +529,14 @@ fn aim_step(
     targets: &[PlayerTarget],
     input: &mut Option<x11::XInput>,
     locked: &mut Option<u64>,
+    trigger_held: bool,
 ) -> Option<(u64, i32, i32)> {
     let local = targets.iter().find(|t| t.is_local);
     let local_ads = local.map(|t| t.ads).unwrap_or(0.0);
     let want_ads = local.map(|t| t.want_ads).unwrap_or(false);
-    let want_canted_ads = local.map(|t| t.want_canted_ads).unwrap_or(false);
+    let canted = local.map(|t| t.want_canted_ads).unwrap_or(false);
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
-    if !aim::should_engage_held(local_ads, ads_min, want_ads, want_canted_ads) {
+    if !aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted) {
         *locked = None;
         return None;
     }
@@ -627,6 +629,7 @@ fn main() {
     if input.is_none() {
         eprintln!("cmaim: XTest input unavailable; aimbot disabled");
     }
+    let mut gamepad = gamepad::Gamepad::open();
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
     loop {
@@ -674,11 +677,17 @@ fn main() {
             }
             overlay.flush();
         }
+        let pad_trigger = gamepad.left_trigger_down().unwrap_or(false);
+        let mouse_trigger = input
+            .as_mut()
+            .and_then(|i| unsafe { i.right_button_down() })
+            .unwrap_or(false);
+        let trigger_held = pad_trigger || mouse_trigger;
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
         if aim_enabled {
             if input.is_some() {
-                aim_dbg = aim_step(&cam, &players, &mut input, &mut aim_lock);
+                aim_dbg = aim_step(&cam, &players, &mut input, &mut aim_lock, trigger_held);
             }
         } else {
             aim_lock = None;
@@ -687,7 +696,7 @@ fn main() {
         if debug_state && frame % 3 == 0 {
             let local = players.iter().find(|p| p.is_local);
             let mut state = format!(
-                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} want_ads={} canted={} players={} aim={:?} lock={:?}\n",
+                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} want_ads={} canted={} pad={} mouse={} players={} aim={:?} lock={:?}\n",
                 frame,
                 cam.pos.x,
                 cam.pos.y,
@@ -698,6 +707,8 @@ fn main() {
                 local.map(|p| p.ads).unwrap_or(0.0),
                 local.map(|p| p.want_ads).unwrap_or(false),
                 local.map(|p| p.want_canted_ads).unwrap_or(false),
+                pad_trigger,
+                mouse_trigger,
                 players.len(),
                 aim_dbg,
                 aim_lock

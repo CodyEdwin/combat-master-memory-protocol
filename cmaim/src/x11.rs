@@ -15,6 +15,18 @@ type Display = c_void;
 extern "C" {
     fn XOpenDisplay(name: *const c_char) -> *mut Display;
     fn XCloseDisplay(dpy: *mut Display) -> c_int;
+    fn XDefaultRootWindow(dpy: *mut Display) -> c_ulong;
+    fn XQueryPointer(
+        dpy: *mut Display,
+        w: c_ulong,
+        root_return: *mut c_ulong,
+        child_return: *mut c_ulong,
+        root_x_return: *mut c_int,
+        root_y_return: *mut c_int,
+        win_x_return: *mut c_int,
+        win_y_return: *mut c_int,
+        mask_return: *mut c_uint,
+    ) -> c_int;
     fn XFlush(dpy: *mut Display) -> c_int;
 }
 
@@ -27,6 +39,9 @@ extern "C" {
         delay: c_ulong,
     ) -> c_int;
 }
+
+/// X11 Button3Mask (right mouse button).
+const BUTTON3_MASK: c_uint = 1 << 10;
 
 pub struct XInput {
     display: *mut Display,
@@ -52,6 +67,33 @@ impl XInput {
         }
         XTestFakeRelativeMotionEvent(self.display, dx as c_int, dy as c_int, 0);
         XFlush(self.display);
+    }
+
+    /// Query the X server's current pointer button mask; true when the right
+    /// mouse button (Button3) is physically held.
+    pub unsafe fn right_button_down(&mut self) -> Option<bool> {
+        if self.display.is_null() {
+            return None;
+        }
+        let root = XDefaultRootWindow(self.display);
+        let (mut rr, mut cr, mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0, 0, 0);
+        let mut mask: c_uint = 0;
+        let ok = XQueryPointer(
+            self.display,
+            root,
+            &mut rr,
+            &mut cr,
+            &mut rx,
+            &mut ry,
+            &mut wx,
+            &mut wy,
+            &mut mask,
+        );
+        if ok == 0 {
+            None
+        } else {
+            Some((mask & BUTTON3_MASK) != 0)
+        }
     }
 }
 
