@@ -1,0 +1,237 @@
+//! Through-wall material factory.
+//!
+//! Uses Unity's built-in `Hidden/Internal-Colored` shader (flat colour with
+//! `_ZTest`/`_ZWrite` material properties) and puts the material in the overlay
+//! render queue so player silhouettes are drawn after opaque walls.
+//!
+//! All functions here call Unity managed code and must run on the main thread.
+
+use std::ffi::c_void;
+
+use crate::api::{Api, ImageInfo, TYPE_KIND_STRING};
+use crate::log::{log_line, log_once};
+
+/// Enemy silhouette colour when occluded (RGBA, bright red).
+pub const COLOR_ENEMY: [f32; 4] = [1.0, 0.08, 0.08, 1.0];
+/// Teammate silhouette colour when occluded (RGBA, blue).
+pub const COLOR_TEAM: [f32; 4] = [0.1, 0.5, 1.0, 1.0];
+/// Silhouette colour when any part of the player is in line of sight (00FF00 green).
+pub const COLOR_VISIBLE: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+/// Overlay render queue: drawn after opaque geometry and transparents.
+pub const RENDER_QUEUE_OVERLAY: i32 = 4000;
+/// `UnityEngine.Rendering.CompareFunction.Always`.
+pub const ZTEST_ALWAYS: i32 = 8;
+
+const SHADER_CANDIDATES: &[&str] = &[
+    "Hidden/Internal-Colored",
+    "Unlit/Color",
+    "Sprites/Default",
+    "UI/Default",
+    "Universal Render Pipeline/Unlit",
+    "Universal Render Pipeline/Lit",
+];
+
+/// Resolved material/shader classes + managed method pointers.
+pub struct MaterialFactory {
+    api: Api,
+    pub material_cls: *mut c_void,
+    pub shader_cls: *mut c_void,
+    ctor: *mut c_void,
+    set_color: *mut c_void,
+    get_color: *mut c_void,
+    set_int: *mut c_void,
+    set_float: *mut c_void,
+    set_render_queue: *mut c_void,
+    shader_is_supported: *mut c_void,
+    /// Strong GC handles that keep created materials alive across matches.
+    handles: Vec<u32>,
+}
+
+impl MaterialFactory {
+    /// Resolve the UnityEngine shader/material classes and methods.
+    ///
+    /// # Safety
+    /// Must be called with an attached IL2CPP domain.
+    pub unsafe fn resolve(api: Api, images: &[ImageInfo]) -> Result<MaterialFactory, String> {
+        let core = "UnityEngine.CoreModule.dll";
+        let material_cls = api.find_class(images, core, "UnityEngine", "Material");
+        let shader_cls = api.find_class(images, core, "UnityEngine", "Shader");
+        if material_cls.is_null() || shader_cls.is_null() {
+            return Err(format!(
+                "class lookup failed: Material={material_cls:p} Shader={shader_cls:p}"
+            ));
+        }
+        let ctor = api.method(material_cls, ".ctor", 1);
+        // Pick the (string name, ...) overloads, not the (int nameID, ...) ones.
+        let set_color =
+            api.method_with_first_param_kind(material_cls, "SetColor", 2, TYPE_KIND_STRING);
+        let get_color =
+            api.method_with_first_param_kind(material_cls, "GetColor", 1, TYPE_KIND_STRING);
+        let set_int = api.method_with_first_param_kind(material_cls, "SetInt", 2, TYPE_KIND_STRING);
+        let set_float =
+            api.method_with_first_param_kind(material_cls, "SetFloat", 2, TYPE_KIND_STRING);
+        let set_render_queue = api.method(material_cls, "set_renderQueue", 1);
+        let shader_is_supported = api.method(shader_cls, "get_isSupported", 0);
+        for (label, ptr) in [
+            ("Material..ctor", ctor),
+            ("Material.SetColor(string,Color)", set_color),
+            ("Material.SetInt(string,int)", set_int),
+            ("Material.SetFloat(string,float)", set_float),
+            ("Material.set_renderQueue", set_render_queue),
+        ] {
+            if ptr.is_null() {
+                return Err(format!("method lookup failed: {label}"));
+            }
+        }
+        Ok(MaterialFactory {
+            api,
+            material_cls,
+            shader_cls,
+            ctor,
+            set_color,
+            get_color,
+            set_int,
+            set_float,
+            set_render_queue,
+            shader_is_supported,
+            handles: Vec::new(),
+        })
+    }
+
+    /// Create and GC-root the occluded colour materials and the in-sight green one.
+    ///
+    /// # Safety
+    /// Main thread only.
+    pub unsafe fn create_materials(&mut self) -> Option<([*mut c_void; 3], [u32; 3])> {
+        let shader = self.find_supported_shader()?;
+        let mut mats = [std::ptr::null_mut(); 3];
+        for (i, color) in [COLOR_ENEMY, COLOR_TEAM, COLOR_VISIBLE]
+            .into_iter()
+            .enumerate()
+        {
+            mats[i] = self.build_material(shader, color);
+            if mats[i].is_null() {
+                return None;
+            }
+        }
+        let mut handles = [0u32; 3];
+        for i in 0..3 {
+            handles[i] = (self.api.gchandle_new)(mats[i], 0);
+            self.handles.push(handles[i]);
+        }
+        log_line(&format!(
+            "materials ready: enemy(red)={:p} team(blue)={:p} visible(green)={:p} handles={handles:?}",
+            mats[0], mats[1], mats[2]
+        ));
+        Some((mats, handles))
+    }
+
+    unsafe fn find_supported_shader(&self) -> Option<*mut c_void> {
+        let find_m = self.api.method(self.shader_cls, "Find", 1);
+        if find_m.is_null() {
+            log_once("no-shader-find", "Shader.Find method missing");
+            return None;
+        }
+        for cname in SHADER_CANDIDATES {
+            let s = self.api.new_managed_string(cname);
+            let mut params = [s];
+            let (obj, exc) = self.api.invoke(find_m, std::ptr::null_mut(), &mut params);
+            if !exc.is_null() || obj.is_null() {
+                log_line(&format!("Shader.Find({cname:?}) -> unavailable"));
+                continue;
+            }
+            let mut supported = true;
+            if !self.shader_is_supported.is_null() {
+                let mut sp: [*mut c_void; 0] = [];
+                let (boxed, sexc) = self.api.invoke(self.shader_is_supported, obj, &mut sp);
+                if sexc.is_null() && !boxed.is_null() {
+                    // Boxed System.Boolean: value byte at +0x10.
+                    supported = *((boxed as *const u8).add(0x10)) != 0;
+                }
+            }
+            log_line(&format!(
+                "Shader.Find({cname:?}) -> {obj:p} supported={supported}"
+            ));
+            if supported {
+                return Some(obj);
+            }
+        }
+        log_once("no-shader", "no supported shader found");
+        None
+    }
+
+    unsafe fn build_material(&self, shader: *mut c_void, color: [f32; 4]) -> *mut c_void {
+        let mat = (self.api.object_new)(self.material_cls);
+        if mat.is_null() {
+            return mat;
+        }
+        let mut cparams = [shader];
+        let (_, exc) = self.api.invoke(self.ctor, mat, &mut cparams);
+        if !exc.is_null() {
+            log_once("ctor-exc", "Material..ctor raised a managed exception");
+            return std::ptr::null_mut();
+        }
+        // _Color
+        let name = self.api.new_managed_string("_Color");
+        let mut col = color;
+        let mut params = [name, col.as_mut_ptr() as *mut c_void];
+        let (_, exc) = self.api.invoke(self.set_color, mat, &mut params);
+        if !exc.is_null() {
+            log_once(
+                "setcolor-exc",
+                "Material.SetColor raised a managed exception",
+            );
+        }
+        if !self.get_color.is_null() {
+            let gname = self.api.new_managed_string("_Color");
+            let mut gparams = [gname];
+            let (got, gexc) = self.api.invoke(self.get_color, mat, &mut gparams);
+            if gexc.is_null() && !got.is_null() {
+                let mut rgba = [0f32; 4];
+                std::ptr::copy_nonoverlapping(
+                    (got as *const u8).add(0x10),
+                    rgba.as_mut_ptr() as *mut u8,
+                    16,
+                );
+                log_line(&format!(
+                    "material {mat:p} GetColor(_Color)=({:.2},{:.2},{:.2},{:.2})",
+                    rgba[0], rgba[1], rgba[2], rgba[3]
+                ));
+            }
+        }
+        // _ZTest = Always, _ZWrite = 0 (Integer properties in the shader).
+        for (prop, ivalue, fvalue) in [
+            ("_ZTest", ZTEST_ALWAYS, ZTEST_ALWAYS as f32),
+            ("_ZWrite", 0i32, 0.0f32),
+        ] {
+            let name = self.api.new_managed_string(prop);
+            let mut iv = ivalue;
+            let mut iparams = [name, &mut iv as *mut i32 as *mut c_void];
+            let (_, iexc) = self.api.invoke(self.set_int, mat, &mut iparams);
+            if !iexc.is_null() {
+                log_once("setint-exc", "Material.SetInt raised a managed exception");
+            }
+            let name = self.api.new_managed_string(prop);
+            let mut fv = fvalue;
+            let mut fparams = [name, &mut fv as *mut f32 as *mut c_void];
+            let (_, fexc) = self.api.invoke(self.set_float, mat, &mut fparams);
+            if !fexc.is_null() {
+                log_once(
+                    "setfloat-exc",
+                    "Material.SetFloat raised a managed exception",
+                );
+            }
+        }
+        // Draw after opaque walls; with ZTest Always the silhouette shows through.
+        let mut queue: i32 = RENDER_QUEUE_OVERLAY;
+        let mut qparams = [&mut queue as *mut i32 as *mut c_void];
+        let (_, qexc) = self.api.invoke(self.set_render_queue, mat, &mut qparams);
+        if !qexc.is_null() {
+            log_once(
+                "setqueue-exc",
+                "Material.set_renderQueue raised a managed exception",
+            );
+        }
+        mat
+    }
+}

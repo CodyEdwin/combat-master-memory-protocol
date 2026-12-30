@@ -1,0 +1,14 @@
+[package]
+name = "cmchams"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only external memory protocol chams helper (LD_PRELOAD module) for Combat Master"
+license = "MIT"
+
+[lib]
+name = "cmchams"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 2
+panic = "abort"

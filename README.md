@@ -16,14 +16,20 @@ It implements the five-step external observer workflow:
 Protocol write-up: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — recovered runtime layout,
 offsets and pointer chains: [`docs/FINDINGS.md`](docs/FINDINGS.md).
 
+An optional companion **CHAMS** helper lives in [`chams/`](chams) and is documented in
+[`docs/CHAMS.md`](docs/CHAMS.md): an in-process Rust cdylib that uses the validated
+IL2CPP API table to colour player models through walls (red when occluded, blue for
+occluded teammates, green when in line of sight), running on the Unity main thread
+via a `GameClient.Update` trampoline.
+
 ## Build
 
 Rust toolchain (1.101 in `~/.cargo/bin` here); zero external crates.
 
 ```sh
-make build        # cargo build --release -> target/release/cmread
-make test         # cargo test (offline unit tests over a synthetic process image)
-make lint         # cargo clippy
+make build        # cargo build --release in repo root (cmread) and chams/
+make test         # cargo test in repo root and chams/ (offline unit tests)
+make lint         # cargo clippy --all-targets -- -D warnings in both crates
 ```
 
 ## Commands
@@ -117,7 +123,8 @@ src/il2cpp.rs   Unity 6000.3 Il2CppClass/FieldInfo recovery and scanning
 src/game.rs     reserved for game-specific reusable helpers
 src/main.rs     cmread CLI
 tests/core.rs   offline regression tests (synthetic image; no GB dumps in git)
-docs/           protocol + findings
+chams/          in-process CHAMS cdylib (api / materials / chams / hook / log modules)
+docs/           protocol, findings and CHAMS write-up
 ```
 
 ## License
