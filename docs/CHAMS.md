@@ -114,14 +114,26 @@ Materials are built on the main thread from `Shader.Find("Hidden/Internal-Colore
 (with `get_isSupported` verified) using `object_new(Material)` + `.ctor(Shader)`:
 
 - `_Color` set to the role colour (verified on-device with `Material.GetColor`);
-- `_ZTest = 8` (`CompareFunction.Always`) and `_ZWrite = 0`, set with both
-  `SetInt(string,int)` and `SetFloat(string,float)`;
+- explicit render state: `_SrcBlend = 1` (One), `_DstBlend = 0` (Zero), `_Cull = 0`
+  (Off), `_ZBias = 0`, `_ZTest = 8` (`CompareFunction.Always`), `_ZWrite = 0`, set
+  with both `SetInt(string,int)` and `SetFloat(string,float)`;
 - `set_renderQueue(4000)` so the material is drawn in the overlay queue **after**
   opaque walls. Without the high queue, depth testing is bypassed but later-drawn
   opaque geometry still overwrites the silhouette.
 
-Both values are checked at runtime: `GetColor("_Color")` logs
-`(1.00,0.08,0.08,1.00)`, `(0.10,0.50,1.00,1.00)` and `(0.00,1.00,0.00,1.00)`.
+Both colour and render state are read back from the material at runtime, e.g.:
+
+```
+GetColor(_Color)=(1.00,0.08,0.08,1.00)
+state: _ZTest=8 _ZWrite=0 _Cull=0 _SrcBlend=1 _DstBlend=0 queue=4000
+```
+
+Before assigning the material the helper calls
+`Renderer.SetPropertyBlock(null)` for each renderer. Per-renderer
+`MaterialPropertyBlock` overrides (used by the game for character effects) can
+override `_Color` and other shader properties on the replacement material and were
+the cause of models rendering magenta with the game's original colours instead of
+the flat CHAMS colour.
 
 Native code holds raw `Il2CppObject*` pointers, which the GC does not scan. The three
 materials and the `System.Type` for `Renderer` are rooted with
@@ -229,18 +241,21 @@ Observed on the running game (Steam Linux Runtime, display `:0`, Vulkan):
 | class lookup | UnityEngine `Shader`, `Material`, `Renderer`, `GameObject`, `Physics`, `LayerMask`, plus `GameClient` and `PlayerRoot` resolved |
 | shader | `Shader.Find("Hidden/Internal-Colored") -> supported=true` |
 | material colours | `GetColor("_Color")` read back red `(1.00,0.08,0.08,1.00)`, blue `(0.10,0.50,1.00,1.00)`, green `(0.00,1.00,0.00,1.00)` |
+| material state | `state: _ZTest=8 _ZWrite=0 _Cull=0 _SrcBlend=1 _DstBlend=0 queue=4000` read back on all three materials |
 | renderer discovery | 5–9 players × 95–283 renderers each via `GameObject.GetComponentsInChildren(Renderer, true)`; `get_sharedMaterial` read back the assigned material pointer |
 | team ids | `PlayerRoot.get_TeamId()` → boxed `Int32` (e.g. `1`); FFA gives each player a distinct id, team modes share ids |
 | layer probe | `LayerMask.LayerToName(0..31)` returned 27 named layers; occluder mask built as `0x81810001` |
 | visibility | `Physics.Linecast` logged `blocked=[true,...]` for occluded players and `raw=true` for players in sight; summaries switched between `E` (red) and `V` (green) |
 | stability | survived multiple live matches and match end/start transitions; no crash with GC-rooted materials and validated player pointers |
-| classic mode | live session: `mode=classic-red`, `apply pass` lists each player's renderer count; red through-wall silhouettes observed in live matches and confirmed working by the user (restored as the default after the visibility experiment) |
+| classic mode | live session (PID 59418, BR match): `mode=classic-red`, `apply pass` listed 29 non-local players × 113–280 renderers, and a frame grab shows a solid `#FF1414` player silhouette behind cover with no magenta fallback |
 
 Early failures found and fixed during validation:
 
 - calling `Shader.Find` from a worker thread aborted the game (`Graphics device is null`) — moved all Unity calls to a `GameClient.Update` main-thread trampoline;
 - wrong table slots (`il2cpp_domain_get` etc.) crashed the process — replaced guesses with the verified slot→RVA checks above;
 - `SetColor` resolving the `int nameID` overload left `_Color` white (magenta vertex-colour patches) — select the `string` overload by parameter type kind;
+- per-renderer `MaterialPropertyBlock` overrides kept the magenta/original look and blocked the flat colour after swapping materials — call `Renderer.SetPropertyBlock(null)` before assigning the CHAMS material;
+- default shader state was not enough for reliable through-wall rendering — set blend/cull/ZWrite/ZTest/queue explicitly and verify the values with `Material.Get*` read-backs;
 - stale player pointers / unrooted materials crashed across match transitions — fresh validated list reads + `gchandle_new` roots;
 - default raycast mask hit the target's own colliders — whitelist world layers from `LayerToName`.
 

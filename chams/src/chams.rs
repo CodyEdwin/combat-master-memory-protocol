@@ -113,6 +113,9 @@ pub struct Chams {
     get_components_1: *mut c_void,
     renderer_type: *mut c_void,
     set_shared_material: *mut c_void,
+    /// Renderer.SetPropertyBlock(MaterialPropertyBlock) — called with null to
+    /// drop per-renderer overrides that could override our material's _Color.
+    clear_property_block: *mut c_void,
     physics_linecast: *mut c_void,
     layer_to_name: *mut c_void,
     layers_probe_done: bool,
@@ -186,6 +189,7 @@ impl Chams {
         let get_components_2 = api.method(game_object_cls, "GetComponentsInChildren", 2);
         let get_components_1 = api.method(game_object_cls, "GetComponentsInChildren", 1);
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
+        let clear_property_block = api.method(renderer_cls, "SetPropertyBlock", 1);
         let layer_mask_cls = api.find_class(images, core, "UnityEngine", "LayerMask");
         let layer_to_name = api.method(layer_mask_cls, "LayerToName", 1);
         // Linecast(Vector3 start, Vector3 end, int layerMask, QueryTriggerInteraction)
@@ -232,6 +236,7 @@ impl Chams {
             get_components_1,
             renderer_type,
             set_shared_material,
+            clear_property_block,
             physics_linecast,
             layer_to_name,
             layers_probe_done: false,
@@ -619,6 +624,10 @@ impl Chams {
                 for r in &renderers {
                     let key = *r as usize;
                     if self.applied_renderers.get(&key).copied() != Some(self.material_enemy) {
+                        if !self.clear_property_block.is_null() {
+                            let _ =
+                                self.invoke1(self.clear_property_block, *r, std::ptr::null_mut());
+                        }
                         let _ = self.invoke1(self.set_shared_material, *r, self.material_enemy);
                         self.applied_renderers.insert(key, self.material_enemy);
                         applied += 1;
@@ -692,6 +701,10 @@ impl Chams {
                 for r in &renderers {
                     let key = *r as usize;
                     if self.applied_renderers.get(&key).copied() != Some(mat) {
+                        if !self.clear_property_block.is_null() {
+                            let _ =
+                                self.invoke1(self.clear_property_block, *r, std::ptr::null_mut());
+                        }
                         let _ = self.invoke1(self.set_shared_material, *r, mat);
                         self.applied_renderers.insert(key, mat);
                         applied += 1;

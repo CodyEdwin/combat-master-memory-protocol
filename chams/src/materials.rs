@@ -41,7 +41,10 @@ pub struct MaterialFactory {
     get_color: *mut c_void,
     set_int: *mut c_void,
     set_float: *mut c_void,
+    get_int: *mut c_void,
+    get_float: *mut c_void,
     set_render_queue: *mut c_void,
+    get_render_queue: *mut c_void,
     shader_is_supported: *mut c_void,
     /// Strong GC handles that keep created materials alive across matches.
     handles: Vec<u32>,
@@ -70,7 +73,11 @@ impl MaterialFactory {
         let set_int = api.method_with_first_param_kind(material_cls, "SetInt", 2, TYPE_KIND_STRING);
         let set_float =
             api.method_with_first_param_kind(material_cls, "SetFloat", 2, TYPE_KIND_STRING);
+        let get_int = api.method_with_first_param_kind(material_cls, "GetInt", 1, TYPE_KIND_STRING);
+        let get_float =
+            api.method_with_first_param_kind(material_cls, "GetFloat", 1, TYPE_KIND_STRING);
         let set_render_queue = api.method(material_cls, "set_renderQueue", 1);
+        let get_render_queue = api.method(material_cls, "get_renderQueue", 0);
         let shader_is_supported = api.method(shader_cls, "get_isSupported", 0);
         for (label, ptr) in [
             ("Material..ctor", ctor),
@@ -92,7 +99,10 @@ impl MaterialFactory {
             get_color,
             set_int,
             set_float,
+            get_int,
+            get_float,
             set_render_queue,
+            get_render_queue,
             shader_is_supported,
             handles: Vec::new(),
         })
@@ -199,20 +209,27 @@ impl MaterialFactory {
                 ));
             }
         }
-        // _ZTest = Always, _ZWrite = 0 (Integer properties in the shader).
-        for (prop, ivalue, fvalue) in [
-            ("_ZTest", ZTEST_ALWAYS, ZTEST_ALWAYS as f32),
-            ("_ZWrite", 0i32, 0.0f32),
+        // Render state for a flat through-wall overlay:
+        //   _SrcBlend=One(1), _DstBlend=Zero(0), _Cull=Off(0), _ZBias=0,
+        //   _ZTest=Always(8), _ZWrite=0, renderQueue=4000 (overlay).
+        // Set both int and float variants for the float shader properties.
+        for (prop, value) in [
+            ("_SrcBlend", 1i32),
+            ("_DstBlend", 0i32),
+            ("_Cull", 0i32),
+            ("_ZBias", 0i32),
+            ("_ZTest", ZTEST_ALWAYS),
+            ("_ZWrite", 0i32),
         ] {
             let name = self.api.new_managed_string(prop);
-            let mut iv = ivalue;
+            let mut iv = value;
             let mut iparams = [name, &mut iv as *mut i32 as *mut c_void];
             let (_, iexc) = self.api.invoke(self.set_int, mat, &mut iparams);
             if !iexc.is_null() {
                 log_once("setint-exc", "Material.SetInt raised a managed exception");
             }
             let name = self.api.new_managed_string(prop);
-            let mut fv = fvalue;
+            let mut fv = value as f32;
             let mut fparams = [name, &mut fv as *mut f32 as *mut c_void];
             let (_, fexc) = self.api.invoke(self.set_float, mat, &mut fparams);
             if !fexc.is_null() {
@@ -232,6 +249,46 @@ impl MaterialFactory {
                 "Material.set_renderQueue raised a managed exception",
             );
         }
+        self.log_render_state(mat);
         mat
+    }
+
+    /// Read back the material render state so live logs prove the shader
+    /// properties and queue actually took effect.
+    unsafe fn log_render_state(&self, mat: *mut c_void) {
+        let mut parts = Vec::new();
+        if !self.get_float.is_null() {
+            for prop in ["_ZTest", "_ZWrite", "_Cull", "_SrcBlend", "_DstBlend"] {
+                let name = self.api.new_managed_string(prop);
+                let mut p = [name];
+                let (ret, exc) = self.api.invoke(self.get_float, mat, &mut p);
+                if exc.is_null() && !ret.is_null() {
+                    let v = *((ret as *const u8).add(0x10) as *const f32);
+                    parts.push(format!("{prop}={v}"));
+                }
+            }
+        }
+        if !self.get_int.is_null() && parts.is_empty() {
+            for prop in ["_ZTest", "_ZWrite", "_Cull", "_SrcBlend", "_DstBlend"] {
+                let name = self.api.new_managed_string(prop);
+                let mut p = [name];
+                let (ret, exc) = self.api.invoke(self.get_int, mat, &mut p);
+                if exc.is_null() && !ret.is_null() {
+                    let v = *((ret as *const u8).add(0x10) as *const i32);
+                    parts.push(format!("{prop}={v}"));
+                }
+            }
+        }
+        if !self.get_render_queue.is_null() {
+            let mut p: [*mut c_void; 0] = [];
+            let (ret, exc) = self.api.invoke(self.get_render_queue, mat, &mut p);
+            if exc.is_null() && !ret.is_null() {
+                let q = *((ret as *const u8).add(0x10) as *const i32);
+                parts.push(format!("queue={q}"));
+            }
+        }
+        if !parts.is_empty() {
+            log_line(&format!("material {mat:p} state: {}", parts.join(" ")));
+        }
     }
 }
