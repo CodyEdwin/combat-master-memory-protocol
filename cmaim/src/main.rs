@@ -8,8 +8,8 @@
 //!
 //! The process is opt-in and reads memory read-only (via root `/proc/<pid>/mem`).
 //! Control files (create/remove them while it runs):
-//!   /tmp/cmaim_enabled   turn ESP overlay on (exists = on)
-//!   /tmp/cmaim_aim       turn aimbot on (exists = on)
+//!   /tmp/cmaim_enabled   turn ESP overlay + ADS aimbot on (exists = on)
+//!   /tmp/cmaim_aim_off   disable aimbot while keeping ESP (exists = off)
 //!   /tmp/cmaim_fov       target FOV degrees (default 25)
 //!   /tmp/cmaim_smooth    aim smoothing 0..1 (default 0.25)
 //!   /tmp/cmaim_sens      mouse counts per degree (default 4.0)
@@ -608,7 +608,7 @@ fn main() {
             }
             let _ = fs::write("/tmp/cmaim_state.txt", state);
         }
-        if local_alive && cam_valid && exists("/tmp/cmaim_aim") && input.is_some() {
+        if local_alive && cam_valid && !exists("/tmp/cmaim_aim_off") && input.is_some() {
             aim_step(&cam, &players, &mut input);
         }
         if debug_state && frame % 180 == 0 {

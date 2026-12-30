@@ -45,8 +45,8 @@ window has an empty XShape input region so it stays click-through.
 
 | path | meaning |
 |---|---|
-| `/tmp/cmaim_enabled` | overlay process active (exists = on) |
-| `/tmp/cmaim_aim` | aimbot active (exists = on) |
+| `/tmp/cmaim_enabled` | overlay + ADS aimbot active (exists = on) |
+| `/tmp/cmaim_aim_off` | optional: disable aimbot while keeping ESP (exists = off) |
 | `/tmp/cmaim_fov` | target FOV cone in degrees (default `25`) |
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
