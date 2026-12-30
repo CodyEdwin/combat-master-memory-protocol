@@ -49,10 +49,7 @@ pub fn parse_maps_text(text: &str) -> Vec<MapRegion> {
         let Some((s, e)) = range.split_once('-') else {
             continue;
         };
-        let (Ok(start), Ok(end)) = (
-            u64::from_str_radix(s, 16),
-            u64::from_str_radix(e, 16),
-        ) else {
+        let (Ok(start), Ok(end)) = (u64::from_str_radix(s, 16), u64::from_str_radix(e, 16)) else {
             continue;
         };
         out.push(MapRegion {
@@ -115,9 +112,7 @@ pub fn modules_from_regions(regions: &[MapRegion]) -> Vec<Module> {
             .strip_suffix(" (deleted)")
             .unwrap_or(&r.path)
             .to_string();
-        let e = groups
-            .entry(path)
-            .or_insert((r.start, r.end, false, false));
+        let e = groups.entry(path).or_insert((r.start, r.end, false, false));
         e.0 = e.0.min(r.start);
         e.1 = e.1.max(r.end);
         e.2 |= r.executable();
@@ -175,5 +170,7 @@ pub fn discover_pid() -> Result<i32, String> {
 
 /// For a given region list and path suffix, find the module base.
 pub fn find_module<'a>(modules: &'a [Module], suffix: &str) -> Option<&'a Module> {
-    modules.iter().find(|m| m.name == suffix || m.path.ends_with(suffix))
+    modules
+        .iter()
+        .find(|m| m.name == suffix || m.path.ends_with(suffix))
 }

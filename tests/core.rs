@@ -1,5 +1,5 @@
 use cmread::il2cpp::{
-    find_classes, read_class_at, read_fields, scan_classes, ClassInfo, FIELDINFO_STRIDE,
+    find_classes, read_all_fields, read_class_at, read_fields, scan_classes, FIELDINFO_STRIDE,
 };
 use cmread::mem::{DumpStore, Memory};
 use cmread::procfs::{modules_from_regions, parse_maps_text, MapRegion};
@@ -95,7 +95,7 @@ fn build_fixture() -> (TestMem, u64) {
 
     // class at 0x3000
     let cls = BASE + 0x3000;
-    m.put_u64(cls + 0x00, image);
+    m.put_u64(cls, image);
     m.put_u64(cls + 0x10, 0);
     m.put_u64(cls + 0x18, s_ns);
     // byval_arg / this_arg
@@ -122,13 +122,13 @@ fn build_fixture() -> (TestMem, u64) {
 
     // FieldInfo array: 2 * 0x20
     let f0 = fields_ptr;
-    m.put_u32(f0 + 0x00, 0);
+    m.put_u32(f0, 0);
     m.put_u32(f0 + 0x04, 0x0400_0001);
     m.put_u64(f0 + 0x08, ty_class_static);
     m.put_u64(f0 + 0x10, cls);
     m.put_u64(f0 + 0x18, s_inst);
     let f1 = fields_ptr + FIELDINFO_STRIDE;
-    m.put_u32(f1 + 0x00, 0x20);
+    m.put_u32(f1, 0x20);
     m.put_u32(f1 + 0x04, 0x0400_0002);
     m.put_u64(f1 + 0x08, ty_f32);
     m.put_u64(f1 + 0x10, cls);
@@ -146,7 +146,10 @@ fn parses_maps_with_spaces_in_path() {
 7f0000000000-7f0000001000 rw-p 00000000 00:00 0 [heap]\n";
     let regions = parse_maps_text(text);
     assert_eq!(regions.len(), 3);
-    assert_eq!(regions[0].path, "/home/user/Combat Master/CombatMaster.x86_64");
+    assert_eq!(
+        regions[0].path,
+        "/home/user/Combat Master/CombatMaster.x86_64"
+    );
     assert!(regions[0].readable() && !regions[0].writable());
     assert!(regions[1].executable());
     assert_eq!(regions[2].path, "[heap]");
@@ -162,7 +165,10 @@ fn parses_maps_with_spaces_in_path() {
 fn reads_cstr_and_values() {
     let (m, _) = build_fixture();
     assert_eq!(m.read_cstr(BASE + 0x120, 64).unwrap(), "Gadget");
-    assert_eq!(m.read_cstr(BASE + 0x150, 64).unwrap(), "Assembly-CSharp.dll");
+    assert_eq!(
+        m.read_cstr(BASE + 0x150, 64).unwrap(),
+        "Assembly-CSharp.dll"
+    );
     assert!(m.read_cstr(BASE + 0x120, 3).is_err()); // unterminated within limit
     assert!(m.read_cstr(0, 8).is_err());
     assert!(m.read_cstr(BASE + 0x30_0000, 8).is_err()); // unmapped
@@ -221,7 +227,11 @@ fn dump_store_reads_indexed_regions() {
     std::fs::write(dir.join(format!("{start:x}.bin")), &payload).unwrap();
     std::fs::write(
         dir.join("index.txt"),
-        format!("{start:x} {:x} {:x} [heap]\n", start + payload.len() as u64, payload.len()),
+        format!(
+            "{start:x} {:x} {:x} [heap]\n",
+            start + payload.len() as u64,
+            payload.len()
+        ),
     )
     .unwrap();
     let store = DumpStore::open(&dir).unwrap();
@@ -229,6 +239,68 @@ fn dump_store_reads_indexed_regions() {
     assert_eq!(store.read_u64(start + 8).unwrap(), 0x0f0e_0d0c_0b0a_0908);
     assert!(store.read_at(start + 60, &mut [0u8; 8]).is_err()); // crosses region
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reads_inherited_fields_parent_first() {
+    let mut m = TestMem::new(BASE, 0x20_000);
+    let s_base = BASE + 0x100;
+    let s_parent = BASE + 0x120;
+    let s_child = BASE + 0x140;
+    let s_parent_f = BASE + 0x160;
+    let s_child_f = BASE + 0x180;
+    m.put_cstr(s_base, "BaseNs");
+    m.put_cstr(s_parent, "Parent");
+    m.put_cstr(s_child, "Child");
+    m.put_cstr(s_parent_f, "a");
+    m.put_cstr(s_child_f, "b");
+    let image = BASE + 0x1000;
+    m.put_u64(image, s_base);
+    let ty = BASE + 0x1400;
+    m.put_u32(ty + 8, 0x0008_0001); // i32 public
+    let parent = BASE + 0x3000;
+    let child = BASE + 0x3400;
+    for (cls, name, parent_ptr, fields_ptr) in [
+        (parent, s_parent, 0u64, BASE + 0x4000u64),
+        (child, s_child, parent, BASE + 0x4100u64),
+    ] {
+        m.put_u64(cls, image);
+        m.put_u64(cls + 0x18, s_base);
+        m.put_u32(cls + 0x28, 0x0012_0001);
+        m.put_u32(cls + 0x38, 0x2012_0000);
+        m.put_u64(cls + 0x40, cls);
+        m.put_u64(cls + 0x50, parent_ptr);
+        m.put_u64(cls + 0x58, name);
+        m.put_u64(cls + 0x78, cls);
+        m.put_u64(cls + 0x98, fields_ptr);
+        m.put_u32(cls + 0xf8, 0x20);
+        m.put_u16(cls + 0x124, 1);
+    }
+    for (fptr, fname, cls) in [
+        (BASE + 0x4000, s_parent_f, parent),
+        (BASE + 0x4100, s_child_f, child),
+    ] {
+        m.put_u32(fptr + 0x04, 0x0400_0001);
+        m.put_u64(fptr + 0x08, ty);
+        m.put_u64(fptr + 0x10, cls);
+        m.put_u64(fptr + 0x18, fname);
+    }
+    let classes = scan_classes(&m);
+    assert_eq!(classes.len(), 2);
+    let child_info = read_class_at(&m, child).unwrap();
+    assert_eq!(child_info.parent, parent);
+    let own = read_fields(&m, &child_info).unwrap();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].name, "b");
+    let all = read_all_fields(&m, &child_info).unwrap();
+    let names: Vec<&str> = all.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, vec!["a", "b"]);
+    assert_eq!(
+        read_all_fields(&m, &read_class_at(&m, parent).unwrap())
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

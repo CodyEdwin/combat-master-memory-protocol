@@ -75,8 +75,7 @@ pub fn valid_ident(s: &str) -> bool {
         return false;
     }
     s.bytes().all(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c, b'_' | b'<' | b'>' | b'`' | b',' | b'.' | b'$')
+        c.is_ascii_alphanumeric() || matches!(c, b'_' | b'<' | b'>' | b'`' | b',' | b'.' | b'$')
     })
 }
 
@@ -142,7 +141,7 @@ pub fn scan_classes(mem: &dyn Memory) -> Vec<ClassInfo> {
             continue;
         }
         let size = reg.size();
-        if size < 0x1000 || size > 512 * 1024 * 1024 {
+        if !(0x1000..=512 * 1024 * 1024).contains(&size) {
             continue;
         }
         const CHUNK: u64 = 8 * 1024 * 1024;
@@ -290,6 +289,34 @@ pub fn read_fields(mem: &dyn Memory, class: &ClassInfo) -> Result<Vec<FieldInfo>
             parent,
             name,
         });
+    }
+    Ok(out)
+}
+
+/// Collect fields of a class plus all ancestors (base classes first, then derived).
+pub fn read_all_fields(mem: &dyn Memory, class: &ClassInfo) -> Result<Vec<FieldInfo>, String> {
+    let mut chain: Vec<ClassInfo> = Vec::new();
+    let mut cur = class.clone();
+    for _ in 0..32 {
+        if cur.addr == 0 || cur.parent == 0 {
+            break;
+        }
+        match read_class_at(mem, cur.parent) {
+            Ok(p) => {
+                cur = p;
+                chain.push(cur.clone());
+            }
+            Err(_) => break,
+        }
+    }
+    let mut out = Vec::new();
+    for c in chain.iter().rev() {
+        if let Ok(mut fs) = read_fields(mem, c) {
+            out.append(&mut fs);
+        }
+    }
+    if let Ok(mut fs) = read_fields(mem, class) {
+        out.append(&mut fs);
     }
     Ok(out)
 }
