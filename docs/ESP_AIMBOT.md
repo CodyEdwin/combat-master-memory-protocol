@@ -21,13 +21,14 @@ control files below.
 
 ```sh
 make build          # cmread + chams + overlay + cmaim
-bash ~/cm.sh        # launches Combat Master on :0 and injects the chams helper
-sudo ./cmaim/target/release/cmaim --pid "$(tr -d '\0' < "/home/reich/.local/share/Steam/steamapps/common/Combat Master/unity.lock")" --display :0
+bash ~/cm.sh        # launches Combat Master, injects chams, starts cmaim (ESP + ADS aimbot enabled)
 ```
 
-`cmaim` discovers the PID from `/proc` if `--pid` is omitted. The chams helper must
-be loaded into the game for accurate camera/player positions (see below); `~/cm.sh`
-handles the launch + injection.
+`~/cm.sh` also works while the game is already running: it detects the PID,
+injects chams if needed, restarts `cmaim` with `/tmp/cmaim_enabled` and removes
+`/tmp/cmaim_aim_off`. `cmaim` discovers the PID from `/proc` if `--pid` is omitted.
+The chams helper must be loaded into the game for accurate camera/player positions
+(see below); `~/cm.sh` handles the launch + injection + helper startup.
 
 Without opening an overlay, print one live snapshot (camera, players, ADS, projected
 screen coordinates) and exit:
