@@ -73,27 +73,28 @@ some match modes (at one point every player was marked local, disabling ESP/aim)
 A debug snapshot is logged every 3 s and the latest per-frame snapshot is written
 to `/tmp/cmaim_state.txt` for validation.
 
-The aimbot only engages while aiming down sights: it reads the local player's
+The aimbot only engages while **normal ADS is actively held**: it reads the local
+`PlayerRoot._playerArming` (`PlayerRoot+0xA8`) → `PlayerArming.IsWantAdsInput`
+(`+0x580`) and requires it to be true, requires
+`IsWantCantedAdsInput` (`+0x581`) to be false, and also requires
 `CameraController._adsPercent` (`CameraController+0x130`, 0 hip-fire .. 1 fully
-ADS) and requires it to be at least `/tmp/cmaim_ads_min`. When engaged it picks
-the alive enemy **closest to the crosshair** (smallest angle from the camera
-forward vector within `fov`) and moves the mouse toward the **centre of the chest**
+ADS) to be at least `/tmp/cmaim_ads_min`. Canted ADS (the separate canted-sight
+input, bound to Mouse 4 / double-tap on controller in the game) does **not**
+engage the aimbot, and releasing the normal ADS trigger disengages immediately
+even if the game's ADS animation is still decaying or canted ADS is active.
+`cmaim` never synthesizes mouse button input. When engaged it picks the alive
+enemy **closest to the crosshair** (smallest angle from the camera forward vector
+within `fov`) and moves the mouse toward the **centre of the chest**
 (`feet + 1.20 m`, `CHEST_HEIGHT`) using `XTestFakeRelativeMotionEvent`, scaled by
 `smooth` and `sens` (aims directly at the target yaw/pitch error, so it does not
 depend on FOV/screen resolution). Target selection is locked to the current
 target (`PlayerRoot` id) while it stays alive inside the FOV; it only switches
 to another enemy if that enemy is at least `4°` closer to the crosshair
 (`SWITCH_MARGIN_DEG`), preventing mid-snap target flipping. The lock resets when
-ADS is released, the target dies/leaves the FOV, or aimbot is disabled.
+normal ADS is released, the target dies/leaves the FOV, or aimbot is disabled.
 The ESP box top / head marker still use the head point (`feet + 1.54 m`,
 `EYE_HEIGHT`), so the crosshair sits on the chest while the head marker is
-visibly above it. To fix the game occasionally leaving mouse ADS engaged after
-the right button is released, `cmaim` queries the X11 pointer button mask and,
-only when ADS was engaged with the right mouse button and `_adsPercent` stays
-above the ADS threshold for ~1 s after that button is physically up,
-synthesizes one short right-button tap (press + release) to exit ADS. It never
-fires for controller-trigger ADS (Xbox left trigger), which does not use the
-mouse button mask.
+visibly above it.
 
 ## Projection assumptions
 
@@ -193,6 +194,12 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
 - **Aim target lock:** unit-tested `select_target_locked`: a locked target is
   kept unless a different enemy is at least `4°` closer to the crosshair, and
   the lock drops when the target dies or leaves the FOV.
-- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 14 cmaim
-  (6 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
+- **Normal ADS hold / canted ADS gate:** live state in the private match showed
+  canted input active (`canted=true want_ads=false local_ads=0.000`) with
+  `aim=None`; holding normal ADS (`want_ads=true canted=false`, `local_ads`
+  rising `0.142 → 1.000`) gave `aim=Some((target, dx, dy))` and target lock;
+  releasing normal ADS (`want_ads=false`) immediately set `aim=None` even while
+  the game's ADS percent was still decaying (`local_ads=0.503`).
+- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 15 cmaim
+  (7 aim + 3 state-parser + 5 radar) tests; `make lint` and `make build` pass on
   the final workspace.

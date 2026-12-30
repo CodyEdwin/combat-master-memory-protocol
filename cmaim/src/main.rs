@@ -32,8 +32,11 @@ use cmread::mem::{LiveMem, Memory};
 use cmread::procfs::discover_pid;
 
 const OFF_PLAYER_CAMERA_CONTROLLER: u64 = 0x48;
+const OFF_PLAYER_ARMING: u64 = 0xa8;
 const OFF_PLAYER_HEALTH: u64 = 0xb8;
 const OFF_PLAYER_POS: u64 = 0x110;
+const OFF_ARMING_WANT_ADS: u64 = 0x580;
+const OFF_ARMING_WANT_CANTED_ADS: u64 = 0x581;
 const OFF_HEALTH_LAST_KNOWN: u64 = 0xd0;
 const OFF_CAMERA_TARGET_ROT: u64 = 0x1fc;
 const OFF_CAMERA_FOV: u64 = 0x248;
@@ -45,10 +48,6 @@ const COL_ENEMY: u32 = 0xFF4040;
 const COL_TEAM: u32 = 0x40A0FF;
 const COL_HEALTH: u32 = 0x40FF40;
 const COL_HEAD: u32 = 0xFFFF40;
-/// Consecutive frames with game ADS active while the physical right mouse button
-/// is up before a synthetic release clears the stuck ADS state (~1 s; longer
-/// than the normal ADS exit animation so we never fight a real release).
-const ADS_STUCK_TICKS: u32 = 55;
 
 const RADAR_X: i32 = 20;
 const RADAR_Y: i32 = 20;
@@ -285,18 +284,31 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
         } else {
             0
         };
-        let ads = if is_local {
+        let (ads, want_ads, want_canted_ads) = if is_local {
             let cam_ptr = mem
                 .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
                 .unwrap_or(0);
-            if cam_ptr != 0 {
+            let ads = if cam_ptr != 0 {
                 mem.read_f32(cam_ptr + OFF_CAMERA_ADS_PERCENT)
                     .unwrap_or(0.0)
             } else {
                 0.0
-            }
+            };
+            let arming = mem.read_u64(root + OFF_PLAYER_ARMING).unwrap_or(0);
+            let read_bool = |offset: u64| -> bool {
+                arming != 0
+                    && mem
+                        .read_vec(arming + offset, 1)
+                        .map(|b| b.first().copied().unwrap_or(0) != 0)
+                        .unwrap_or(false)
+            };
+            (
+                ads,
+                read_bool(OFF_ARMING_WANT_ADS),
+                read_bool(OFF_ARMING_WANT_CANTED_ADS),
+            )
         } else {
-            0.0
+            (0.0, false, false)
         };
         let feet_y = pos[1] - EYE_HEIGHT;
         out.push(PlayerTarget {
@@ -308,6 +320,8 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             feet: Vec3::new(pos[0], feet_y, pos[2]),
             aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
             ads,
+            want_ads,
+            want_canted_ads,
         });
     }
     out
@@ -327,6 +341,10 @@ struct PlayerTarget {
     aim: Vec3,
     /// Local camera ADS 0..1 (only meaningful on the local player).
     ads: f32,
+    /// PlayerArming.IsWantAdsInput: normal ADS trigger/key held.
+    want_ads: bool,
+    /// PlayerArming.IsWantCantedAdsInput: canted ADS input held.
+    want_canted_ads: bool,
 }
 
 struct LiveGame {
@@ -511,13 +529,12 @@ fn aim_step(
     input: &mut Option<x11::XInput>,
     locked: &mut Option<u64>,
 ) -> Option<(u64, i32, i32)> {
-    let local_ads = targets
-        .iter()
-        .find(|t| t.is_local)
-        .map(|t| t.ads)
-        .unwrap_or(0.0);
+    let local = targets.iter().find(|t| t.is_local);
+    let local_ads = local.map(|t| t.ads).unwrap_or(0.0);
+    let want_ads = local.map(|t| t.want_ads).unwrap_or(false);
+    let want_canted_ads = local.map(|t| t.want_canted_ads).unwrap_or(false);
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
-    if !aim::should_engage(local_ads, ads_min) {
+    if !aim::should_engage_held(local_ads, ads_min, want_ads, want_canted_ads) {
         *locked = None;
         return None;
     }
@@ -612,16 +629,9 @@ fn main() {
     }
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
-    let mut ads_stuck_ticks: u32 = 0;
-    // Only run the mouse stuck-ADS workaround when ADS was actually engaged
-    // with the right mouse button; controller trigger ADS must never get a
-    // synthetic right click.
-    let mut ads_via_mouse = false;
     loop {
         if !exists("/tmp/cmaim_enabled") {
             aim_lock = None;
-            ads_stuck_ticks = 0;
-            ads_via_mouse = false;
             unsafe {
                 overlay.clear();
                 overlay.flush();
@@ -641,8 +651,6 @@ fn main() {
             Some(c) => c,
             None => {
                 aim_lock = None;
-                ads_stuck_ticks = 0;
-                ads_via_mouse = false;
                 unsafe {
                     overlay.clear();
                     overlay.flush();
@@ -666,43 +674,6 @@ fn main() {
             }
             overlay.flush();
         }
-        if local_alive && cam_valid {
-            let local_ads = players
-                .iter()
-                .find(|p| p.is_local)
-                .map(|p| p.ads)
-                .unwrap_or(0.0);
-            let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
-            if local_ads < ads_min {
-                ads_stuck_ticks = 0;
-                ads_via_mouse = false;
-            } else if let Some(inp) = input.as_mut() {
-                match unsafe { inp.right_button_down() } {
-                    Some(true) => {
-                        ads_via_mouse = true;
-                        ads_stuck_ticks = 0;
-                    }
-                    Some(false) if ads_via_mouse => {
-                        ads_stuck_ticks += 1;
-                        if ads_stuck_ticks >= ADS_STUCK_TICKS {
-                            unsafe {
-                                inp.tap_right_button();
-                            }
-                            ads_stuck_ticks = 0;
-                            ads_via_mouse = false;
-                            eprintln!("cmaim: cleared stuck mouse ADS (right button released)");
-                        }
-                    }
-                    _ => ads_stuck_ticks = 0,
-                }
-            } else {
-                ads_stuck_ticks = 0;
-                ads_via_mouse = false;
-            }
-        } else {
-            ads_stuck_ticks = 0;
-            ads_via_mouse = false;
-        }
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
         if aim_enabled {
@@ -716,7 +687,7 @@ fn main() {
         if debug_state && frame % 3 == 0 {
             let local = players.iter().find(|p| p.is_local);
             let mut state = format!(
-                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} players={} aim={:?} lock={:?}\n",
+                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} want_ads={} canted={} players={} aim={:?} lock={:?}\n",
                 frame,
                 cam.pos.x,
                 cam.pos.y,
@@ -725,6 +696,8 @@ fn main() {
                 cam.pitch_deg,
                 cam.fov_deg,
                 local.map(|p| p.ads).unwrap_or(0.0),
+                local.map(|p| p.want_ads).unwrap_or(false),
+                local.map(|p| p.want_canted_ads).unwrap_or(false),
                 players.len(),
                 aim_dbg,
                 aim_lock

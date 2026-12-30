@@ -22,6 +22,19 @@ pub fn should_engage(ads_percent: f32, min_ads: f32) -> bool {
     ads_percent.is_finite() && ads_percent >= min_ads
 }
 
+/// Engage only while the normal ADS input is held and the game is actually
+/// aiming down sights. Canted ADS (`IsWantCantedAdsInput`) must not engage the
+/// aimbot, and releasing normal ADS disengages immediately even if the game's
+/// ADS animation is still decaying or canted ADS is active.
+pub fn should_engage_held(
+    ads_percent: f32,
+    min_ads: f32,
+    want_ads_input: bool,
+    want_canted_ads_input: bool,
+) -> bool {
+    want_ads_input && !want_canted_ads_input && should_engage(ads_percent, min_ads)
+}
+
 /// Pick the alive non-local candidate within `fov_deg` whose aim point (chest)
 /// has the smallest angle to the camera forward vector (closest to crosshair).
 pub fn select_target(cam: &Camera, candidates: &[AimCandidate], fov_deg: f32) -> Option<usize> {
@@ -141,6 +154,15 @@ mod tests {
         assert!(should_engage(0.1, 0.1));
         assert!(should_engage(1.0, 0.1));
         assert!(!should_engage(f32::NAN, 0.1));
+    }
+
+    #[test]
+    fn ads_gate_requires_normal_ads_held_not_canted() {
+        assert!(should_engage_held(1.0, 0.1, true, false));
+        assert!(!should_engage_held(1.0, 0.1, false, false)); // released
+        assert!(!should_engage_held(1.0, 0.1, true, true)); // canted
+        assert!(!should_engage_held(1.0, 0.1, false, true)); // canted only
+        assert!(!should_engage_held(0.05, 0.1, true, false)); // not ADS yet
     }
 
     #[test]
