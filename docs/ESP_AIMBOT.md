@@ -87,12 +87,13 @@ to another enemy if that enemy is at least `4°` closer to the crosshair
 ADS is released, the target dies/leaves the FOV, or aimbot is disabled.
 The ESP box top / head marker still use the head point (`feet + 1.54 m`,
 `EYE_HEIGHT`), so the crosshair sits on the chest while the head marker is
-visibly above it. To fix the game occasionally leaving ADS engaged after the
-right button is released, `cmaim` queries the X11 pointer button mask and, when
-`_adsPercent` stays above the ADS threshold for ~1 s while right mouse is not
-physically held, synthesizes a short right-button tap (press + release) to
-exit ADS; the 1 s threshold is longer than the normal ADS exit animation so it
-does not fight a legitimate release.
+visibly above it. To fix the game occasionally leaving mouse ADS engaged after
+the right button is released, `cmaim` queries the X11 pointer button mask and,
+only when ADS was engaged with the right mouse button and `_adsPercent` stays
+above the ADS threshold for ~1 s after that button is physically up,
+synthesizes one short right-button tap (press + release) to exit ADS. It never
+fires for controller-trigger ADS (Xbox left trigger), which does not use the
+mouse button mask.
 
 ## Projection assumptions
 

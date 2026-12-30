@@ -612,10 +612,15 @@ fn main() {
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
     let mut ads_stuck_ticks: u32 = 0;
+    // Only run the mouse stuck-ADS workaround when ADS was actually engaged
+    // with the right mouse button; controller trigger ADS must never get a
+    // synthetic right click.
+    let mut ads_via_mouse = false;
     loop {
         if !exists("/tmp/cmaim_enabled") {
             aim_lock = None;
             ads_stuck_ticks = 0;
+            ads_via_mouse = false;
             unsafe {
                 overlay.clear();
                 overlay.flush();
@@ -636,6 +641,7 @@ fn main() {
             None => {
                 aim_lock = None;
                 ads_stuck_ticks = 0;
+                ads_via_mouse = false;
                 unsafe {
                     overlay.clear();
                     overlay.flush();
@@ -701,29 +707,35 @@ fn main() {
                 .map(|p| p.ads)
                 .unwrap_or(0.0);
             let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
-            if local_ads >= ads_min {
-                if let Some(inp) = input.as_mut() {
-                    let button_down = unsafe { inp.right_button_down() };
-                    if button_down == Some(false) {
+            if local_ads < ads_min {
+                ads_stuck_ticks = 0;
+                ads_via_mouse = false;
+            } else if let Some(inp) = input.as_mut() {
+                match unsafe { inp.right_button_down() } {
+                    Some(true) => {
+                        ads_via_mouse = true;
+                        ads_stuck_ticks = 0;
+                    }
+                    Some(false) if ads_via_mouse => {
                         ads_stuck_ticks += 1;
                         if ads_stuck_ticks >= ADS_STUCK_TICKS {
                             unsafe {
                                 inp.tap_right_button();
                             }
                             ads_stuck_ticks = 0;
-                            eprintln!("cmaim: cleared stuck ADS (right button released)");
+                            ads_via_mouse = false;
+                            eprintln!("cmaim: cleared stuck mouse ADS (right button released)");
                         }
-                    } else {
-                        ads_stuck_ticks = 0;
                     }
-                } else {
-                    ads_stuck_ticks = 0;
+                    _ => ads_stuck_ticks = 0,
                 }
             } else {
                 ads_stuck_ticks = 0;
+                ads_via_mouse = false;
             }
         } else {
             ads_stuck_ticks = 0;
+            ads_via_mouse = false;
         }
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
         if aim_enabled {
