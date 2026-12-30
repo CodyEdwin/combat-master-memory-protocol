@@ -26,16 +26,14 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT, CAMERA_Y_OFFSET, EYE_HEIGHT, HEAD_TOP};
+use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT, EYE_HEIGHT, HEAD_TOP};
 use cmread::mem::{LiveMem, Memory};
 use cmread::procfs::discover_pid;
 
 const OFF_PLAYER_CAMERA_CONTROLLER: u64 = 0x48;
-const OFF_PLAYER_IS_OWNER: u64 = 0x108;
 const OFF_PLAYER_HEALTH: u64 = 0xb8;
 const OFF_PLAYER_POS: u64 = 0x110;
 const OFF_HEALTH_LAST_KNOWN: u64 = 0xd0;
-const OFF_CAMERA_TARGET_POS: u64 = 0x1f0;
 const OFF_CAMERA_TARGET_ROT: u64 = 0x1fc;
 const OFF_CAMERA_FOV: u64 = 0x248;
 const OFF_CAMERA_WORLD_ROT: u64 = 0x114;
@@ -81,6 +79,106 @@ fn parse_args() -> Opts {
         i += 1;
     }
     o
+}
+
+type PlayerPositions = std::collections::HashMap<u64, Vec3>;
+
+/// Parse the chams `/tmp/cm_players_state.txt`: one line per player
+/// `player <hex root> <x> <y> <z> <local> <alive>` with actual Transform positions.
+fn parse_players_state(text: &str) -> PlayerPositions {
+    let mut out = PlayerPositions::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 5 || parts[0] != "player" {
+            continue;
+        }
+        let Ok(root) = u64::from_str_radix(parts[1], 16) else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(z)) = (
+            parts[2].parse::<f32>(),
+            parts[3].parse::<f32>(),
+            parts[4].parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            out.insert(root, Vec3::new(x, y, z));
+        }
+    }
+    out
+}
+
+fn read_players_state_file() -> Option<PlayerPositions> {
+    let path = "/tmp/cm_players_state.txt";
+    let meta = fs::metadata(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    Some(parse_players_state(&text))
+}
+
+fn apply_actual_positions(players: &mut [PlayerTarget]) {
+    let Some(map) = read_players_state_file() else {
+        return;
+    };
+    for p in players.iter_mut() {
+        if let Some(&pos) = map.get(&p.root) {
+            p.pos = pos;
+            p.head = Vec3::new(pos.x, pos.y + EYE_HEIGHT + AIM_HEIGHT, pos.z);
+            p.feet = pos;
+        }
+    }
+}
+
+/// Parse the chams `/tmp/cm_camera_state.txt` (`pos/fwd/up/right/fov`) into
+/// `(position, yaw, pitch, fov)` using the render camera's forward vector.
+fn parse_camera_state(text: &str) -> Option<(Vec3, f32, f32, f32)> {
+    let mut pos = None;
+    let mut fwd = None;
+    let mut fov = None;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let nums: Vec<f32> = parts[1..]
+            .iter()
+            .filter_map(|x| x.parse::<f32>().ok())
+            .collect();
+        match parts[0] {
+            "pos" if nums.len() == 3 => pos = Some(Vec3::new(nums[0], nums[1], nums[2])),
+            "fwd" if nums.len() == 3 => fwd = Some(Vec3::new(nums[0], nums[1], nums[2])),
+            "fov" if !nums.is_empty() => fov = Some(nums[0]),
+            _ => {}
+        }
+    }
+    let pos = pos?;
+    let fwd = fwd?;
+    let fov = fov?;
+    if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+        return None;
+    }
+    if !fwd.x.is_finite() || !fwd.y.is_finite() || !fwd.z.is_finite() || fwd.length() < 1e-4 {
+        return None;
+    }
+    if !fov.is_finite() {
+        return None;
+    }
+    let yaw = fwd.x.atan2(fwd.z).to_degrees();
+    let pitch = (-fwd.y).asin().to_degrees();
+    Some((pos, yaw, pitch, fov.clamp(10.0, 170.0)))
+}
+
+fn read_camera_state_file() -> Option<(Vec3, f32, f32, f32)> {
+    let path = "/tmp/cm_camera_state.txt";
+    let meta = fs::metadata(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    parse_camera_state(&text)
 }
 
 fn read_f32(path: &str, default: f32) -> f32 {
@@ -153,11 +251,10 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
     let mut out = Vec::new();
     for root in roots {
         let pos_opt = read_vec3(mem, root + OFF_PLAYER_POS);
-        let is_owner = mem
-            .read_vec(root + OFF_PLAYER_IS_OWNER, 1)
-            .map(|b| b.first().copied().unwrap_or(0) != 0)
-            .unwrap_or(false);
-        let is_local = root == my_player || is_owner;
+        // Only PlayerRoot.MyPlayer is the local player. The IsOwner byte is also
+        // set for bots owned by this client in some matches (all players became
+        // local=true, which disabled ESP/aim for everyone).
+        let is_local = root == my_player;
         // Local player can be at (0,0,0) before spawn while its CameraController
         // is already valid; keep it so ADS gating and camera work. Other players
         // at origin are unspawned placeholders and are skipped.
@@ -248,31 +345,37 @@ impl LiveGame {
     }
 
     fn camera(&self) -> Option<Camera> {
-        // Prefer the live AllPlayers entry flagged IsOwner (local player);
-        // fall back to PlayerRoot.MyPlayer static if it still resolves.
+        // Ground truth camera pose is the real render Camera transform published
+        // by chams to /tmp/cm_camera_state.txt. CameraController._targetPos is
+        // stale/not the rendered camera, and the local PlayerRoot network
+        // position can lag the camera.
         let pr = self.player_root.as_ref()?;
         let players = read_players(&self.mem, Some(pr));
-        let local_root = players.iter().find(|p| p.is_local).map(|p| p.root);
-        let root = match (local_root, pr.static_fields) {
-            (Some(r), _) => r,
-            (None, sf) if sf != 0 => self.mem.read_u64(sf + 0x8).ok()?,
-            _ => return None,
-        };
-        if root == 0 {
-            return None;
-        }
+        let local = players.iter().find(|p| p.is_local)?;
         let cam_ptr = self
             .mem
-            .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
+            .read_u64(local.root + OFF_PLAYER_CAMERA_CONTROLLER)
             .ok()?;
         if cam_ptr == 0 {
             return None;
         }
-        let pos = read_vec3(&self.mem, cam_ptr + OFF_CAMERA_TARGET_POS)?;
+        // Prefer the real render Camera pose published by chams on the main
+        // thread (/tmp/cm_camera_state.txt); fall back to local PlayerRoot pos
+        // and CameraController rotation if the helper is not loaded.
+        if let Some((pos, yaw, pitch, fov)) = read_camera_state_file() {
+            return Some(Camera {
+                pos,
+                yaw_deg: yaw,
+                pitch_deg: pitch,
+                fov_deg: fov,
+                width: 1600.0,
+                height: 900.0,
+            });
+        }
         let rot = read_vec3(&self.mem, cam_ptr + OFF_CAMERA_WORLD_ROT)?;
         let fov = self.mem.read_f32(cam_ptr + OFF_CAMERA_FOV).unwrap_or(60.0);
         Some(Camera {
-            pos: Vec3::new(pos[0], pos[1] + CAMERA_Y_OFFSET, pos[2]),
+            pos: local.pos,
             yaw_deg: rot[1],
             pitch_deg: rot[0],
             fov_deg: if (20.0..=150.0).contains(&fov) {
@@ -388,7 +491,8 @@ fn main() {
         }
     };
     if opts.selftest {
-        let players = read_players(&game.mem, game.player_root.as_ref());
+        let mut players = read_players(&game.mem, game.player_root.as_ref());
+        apply_actual_positions(&mut players);
         let cam = game.camera();
         println!("selftest pid={} players={}", game.pid, players.len());
         if let Some(c) = cam {
@@ -439,7 +543,8 @@ fn main() {
             thread::sleep(Duration::from_millis(200));
             continue;
         }
-        let players = read_players(&game.mem, game.player_root.as_ref());
+        let mut players = read_players(&game.mem, game.player_root.as_ref());
+        apply_actual_positions(&mut players);
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame
@@ -542,5 +647,39 @@ fn main() {
         }
         frame += 1;
         thread::sleep(Duration::from_millis(16));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_camera_state_pose() {
+        let text = "pos 10.5 -2.25 30.0\nfwd 0.0 -0.5 0.8660254\nup 0.0 0.8660254 0.5\nright 1.0 0.0 0.0\nfov 40.0\n";
+        let (pos, yaw, pitch, fov) = parse_camera_state(text).expect("camera state");
+        assert!((pos.x - 10.5).abs() < 1e-3 && (pos.y + 2.25).abs() < 1e-3);
+        assert!(yaw.abs() < 1e-2);
+        assert!((pitch - 30.0).abs() < 1e-2);
+        assert!((fov - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_incomplete_or_nonfinite_camera_state() {
+        assert!(parse_camera_state("pos 1 2 3\nfov 60\n").is_none());
+        assert!(parse_camera_state("pos NaN 2 3\nfwd 0 0 1\nfov 60\n").is_none());
+        assert!(parse_camera_state("pos 1 2 3\nfwd 0 0 0\nfov 60\n").is_none());
+        assert!(parse_camera_state("pos 1 2 3\nfwd 0 0 1\nfov NaN\n").is_none());
+    }
+
+    #[test]
+    fn parses_players_state_and_ignores_bad_lines() {
+        let text = "player 7f8da57312a0 1.5 -2.0 3.25 1 1\nplayer zz 1 2 3 0 0\nplayer 7f8d8f002d20 NaN 2 3 0 0\nplayer 7f8d8f002d20 4.0 5.0 -6.0 0 1\n";
+        let map = parse_players_state(text);
+        assert_eq!(map.len(), 2);
+        let local = map.get(&0x7f8da57312a0).expect("local line");
+        assert!((local.x - 1.5).abs() < 1e-3 && (local.z - 3.25).abs() < 1e-3);
+        let enemy = map.get(&0x7f8d8f002d20).expect("enemy line");
+        assert!((enemy.y - 5.0).abs() < 1e-3);
     }
 }

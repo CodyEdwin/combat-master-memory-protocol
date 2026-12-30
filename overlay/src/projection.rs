@@ -107,9 +107,6 @@ pub const AIM_HEIGHT: f32 = 0.0;
 pub const EYE_HEIGHT: f32 = 1.54;
 /// Extra height above the eye to cover the top of the head for ESP boxes.
 pub const HEAD_TOP: f32 = 0.02;
-/// `CameraController._targetPos.y` sits below the real eye/camera height;
-/// live silhouette alignment against chams models measured ~0.93 m higher.
-pub const CAMERA_Y_OFFSET: f32 = 0.93;
 
 #[cfg(test)]
 mod tests {

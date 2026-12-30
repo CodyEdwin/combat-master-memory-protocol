@@ -1,31 +1,33 @@
-# ESP overlay + aimbot (`overlay/`, `cmaim/`)
+# ESP overlay + aimbot (`overlay/`, `cmaim/`, `chams/`)
 
-Opt-in external additions to the read-only `cmread` toolkit. Both are separate
-Rust crates:
+Opt-in external additions to the read-only `cmread` toolkit. Separate Rust crates:
 
 ```
+chams/src/chams.rs        in-process helper: CHAMS colouring + live camera/player state publisher
 overlay/src/lib.rs        pure-Rust X11 ARGB visual + XRender click-through overlay
-overlay/src/projection.rs world→screen pinhole projection from CameraController Euler angles
-cmaim/src/main.rs         memory readers, ESP loop, selftest, debug logging
+overlay/src/projection.rs world→screen pinhole projection
+cmaim/src/main.rs         memory readers, ESP loop, selftest, state file consumers
 cmaim/src/aim.rs          pure aim math: ADS gate, closest-to-crosshair selection, mouse delta
 cmaim/src/x11.rs          X11/XTest relative mouse motion
 ```
 
-Security/scope: reads `/proc/<pid>/mem` read-only (`O_RDONLY`, root needed while
+Security/scope: `cmaim` reads `/proc/<pid>/mem` read-only (`O_RDONLY`, root needed while
 `yama/ptrace_scope=1`). The overlay window uses `override_redirect` and an empty
 XShape input region, so clicks and keyboard input pass through to the game.
-Nothing is written to game memory and no files are modified other than the
+Nothing is written to game memory; runtime state is exchanged only through the
 control files below.
 
 ## Build and run
 
 ```sh
-make build          # cmread + chams
-make cmaim          # builds overlay + cmaim binaries
+make build          # cmread + chams + overlay + cmaim
+bash ~/cm.sh        # launches Combat Master on :0 and injects the chams helper
 sudo ./cmaim/target/release/cmaim --pid "$(tr -d '\0' < "/home/reich/.local/share/Steam/steamapps/common/Combat Master/unity.lock")" --display :0
 ```
 
-`cmaim` discovers the PID from `/proc` if `--pid` is omitted.
+`cmaim` discovers the PID from `/proc` if `--pid` is omitted. The chams helper must
+be loaded into the game for accurate camera/player positions (see below); `~/cm.sh`
+handles the launch + injection.
 
 Without opening an overlay, print one live snapshot (camera, players, ADS, projected
 screen coordinates) and exit:
@@ -50,42 +52,56 @@ window has an empty XShape input region so it stays click-through.
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
 | `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
+| `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |
+| `/tmp/cm_players_state.txt` | written by `chams`: `player <root> <x> <y> <z> <local> <alive>` actual Transform positions |
 
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, scaled by `_lastKnowHealth`), head marker
 (yellow) and a tracer line from screen centre. Local player and dead players
 (`_lastKnowHealth <= 0`) are skipped, and when the local player is dead/respawning
-(death camera, whose `CameraController` transform is not the rendered camera) or
-the camera position is zero/unspawned, drawing and aimbot are suppressed so no
-bogus boxes appear over the death screen. The local player is identified from
-`PlayerRoot.MyPlayer` or the `IsOwner` byte at `PlayerRoot+0x108`; it may sit at
-`(0,0,0)` while spawning, so it is kept for camera/ADS reads and only excluded
-from drawing/targeting. A debug snapshot is logged every 60 frames with camera,
-local ADS and per-player angles/projections, and the latest per-frame snapshot is
-written to `/tmp/cmaim_state.txt` for validation.
+or the camera position is zero/unspawned, drawing and aimbot are suppressed so no
+bogus boxes appear over the death screen. The local player is identified solely
+from the `PlayerRoot.MyPlayer` static (`PlayerRoot+0x8`); the `IsOwner` byte at
+`PlayerRoot+0x108` is not reliable because it is also set for client-owned bots in
+some match modes (at one point every player was marked local, disabling ESP/aim).
+A debug snapshot is logged every 3 s and the latest per-frame snapshot is written
+to `/tmp/cmaim_state.txt` for validation.
 
 The aimbot only engages while aiming down sights: it reads the local player's
 `CameraController._adsPercent` (`CameraController+0x130`, 0 hip-fire .. 1 fully
 ADS) and requires it to be at least `/tmp/cmaim_ads_min`. When engaged it picks
 the alive enemy **closest to the crosshair** (smallest angle from the camera
-forward vector within `fov`) and moves the mouse toward the head point
-(`PlayerRoot position`, i.e. eye height) using `XTestFakeRelativeMotionEvent`, scaled by
-`smooth` and `sens` (aims directly at the target yaw/pitch error, so it does not depend on FOV/screen resolution).
+forward vector within `fov`) and moves the mouse toward the head point using
+`XTestFakeRelativeMotionEvent`, scaled by `smooth` and `sens` (aims directly at
+the target yaw/pitch error, so it does not depend on FOV/screen resolution).
 
 ## Projection assumptions
 
-- Camera position: `CameraController._targetPos` (`+0x1F0`, Vector3). Live
-  silhouette alignment against chams models showed `_targetPos.y` sits ~0.93 m
-  below the real eye/camera height, so the helper adds `CAMERA_Y_OFFSET = 0.93`
-  to `pos.y` (`x`/`z` are used as-is).
-- View angles: `CameraController._previousWorldRotation` (`+0x114`, Euler
-  degrees, x = pitch, y = yaw; positive pitch is down).
-- Vertical FOV: `CameraController._lastCameraFov` (`+0x248`, default 60).
-- Screen size: fixed `1600x900` (matches the test display `:0`).
-- Player positions: `PlayerRoot._lastMyPositionSpectatorHeard` (`+0x110`) is at
-  eye/head height (≈1.54 m above the floor), not at the feet. The aim target is
-  the root position itself; ESP box top adds `0.02 m` above it and feet are
-  `1.54 m` below the root (`EYE_HEIGHT`).
+- **Camera pose:** the real render `Camera` transform, read on the Unity main
+  thread by `chams` from `CameraController._renderCamera` (`+0x210`) via
+  `Component.get_transform` → `Transform.get_position/get_forward/get_up/get_right`,
+  with vertical FOV from `CameraController._lastCameraFov` (`+0x248`). `chams`
+  atomically publishes it to `/tmp/cm_camera_state.txt` every 2nd helper tick
+  (~65 Hz live); `cmaim` parses it with a 1 s freshness check and derives
+  `yaw = atan2(fwd.x, fwd.z)`, `pitch = asin(-fwd.y)`. `CameraController._targetPos`
+  (`+0x1F0`) is **not** the rendered camera (it stays constant/stale while the
+  render camera moves), and the local PlayerRoot network position can lag the
+  camera. If the file is absent/stale, `cmaim` falls back to local PlayerRoot
+  position and `_previousWorldRotation`.
+- **Player positions:** the root `_lastMyPositionSpectatorHeard` field
+  (`PlayerRoot+0x110`) is a stale network position and does not follow the
+  rendered model. `chams` reads each player's actual `PlayerRoot` Transform
+  position (`Component.get_transform` → `Transform.get_position`, feet) and
+  publishes `/tmp/cm_players_state.txt` (~30 Hz live); `cmaim` matches entries by
+  `PlayerRoot` pointer and overrides the network positions. Box top is
+  `feet + 1.54 m` (`EYE_HEIGHT`) plus `0.02 m` (`HEAD_TOP`); feet are the
+  Transform position. The aim target is `feet + 1.54 m` (`EYE_HEIGHT + AIM_HEIGHT`).
+  Without the chams file, `cmaim` falls back to the root network field.
+- **Visibility (`chams` red/green):** linecasts use the real render camera position
+  (`render_camera_pose`), not `_targetPos`/the local network position.
+- **View angles:** `CameraController._previousWorldRotation` (`+0x114`, Euler
+  degrees, x = pitch, y = yaw; positive pitch is down) is used only as a fallback.
+- **Screen size:** fixed `1600x900` (matches the test display `:0`).
 
 If the game runs at another resolution, edit the `Camera` width/height in
 `cmaim/src/main.rs` (`game.camera()`) or query `UnityEngine.Screen.width/height`
@@ -96,47 +112,54 @@ via IL2CPP (future work).
 - External overlay has no per-pixel occlusion, so boxes/tracers show through
   walls (expected for ESP) and are drawn over the whole screen but only around
   known player positions.
-- Aim target uses root+constant height rather than a bone/hitbox component;
-  head height offsets may vary by stance.
-- No anti-cheat evasion is implemented; offsets and class names are specific
-  to this Combat Master Linux build.
+- The external overlay depends on the injected `chams` helper to publish fresh
+  camera and Transform positions; without it the fallback positions are stale and
+  ESP/aim will drift.
+- Aim target uses Transform feet + constant height rather than a bone/hitbox
+  component; head height offsets may vary by stance.
+- No anti-cheat evasion is implemented; offsets and class names are specific to
+  this Combat Master Linux build.
 
-## Live validation (PID 48617, Combat Master 6000.3.29f1)
+## Live validation
 
-- **Overlay transparency:** the overlay creates a 32-bit ARGB visual (`XGetVisualInfo`
-  depth 32) and draws with XRender (`XRenderFillRectangle`), clearing previous-frame
-  rectangles to alpha 0 with `PictOpSrc` (full alpha-0 clear once at start). Live
-  captures show the game scene through the overlay with ESP rectangles/tracers drawn
-  on top (no black screen); the XShape input region is empty so input is click-through.
-- **Selftest / camera:** `--selftest` prints live camera and per-player projections,
-  e.g. `camera pos=(26.517,1.398,1.975) yaw=14.73 pitch=0.00 fov=60.00` (y includes
-  `CAMERA_Y_OFFSET=0.93`) and
-  `#1 local=false ... head_angle=10.09 head_screen=Some((932.9,410.1,49.3))`.
-  Local player `IsOwner`/`MyPlayer` detection correctly marks the local entry
-  (`local=true`) even when its `_lastMyPositionSpectatorHeard` is `(0,0,0)`.
+### Final clean build (PID 263041, Combat Master 6000.3.29f1, Fuji deathmatch)
+
+Fresh launch via `~/cm.sh`, single `libcmchams` injection (`grep -c "hook
+installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
+`/tmp/cmaim_state_on`; state files updated live (camera ≈65 Hz, players ≈30 Hz).
+
+- **Overlay transparency/click-through:** the overlay creates a 32-bit ARGB visual
+  (`XGetVisualInfo` depth 32) and draws with XRender (`XRenderFillRectangle`),
+  clearing previous-frame rectangles to alpha 0 with `PictOpSrc` (full alpha-0
+  clear once at start). Live captures (`g3.png`) show the game scene through the
+  overlay with ESP rectangles/tracers on top (no black screen); the XShape input
+  region is empty so input is click-through.
+- **Projection/overlay alignment:** synchronized capture
+  `/tmp/opencode/g3.ppm` + state `frame=2784` (`cam=(33.126,-3.223,-72.118)
+  yaw=38.22 pitch=5.17 fov=60.00`, local alive): alive enemy `#5` projected
+  `head=(113,421) feet=(114,443)` (box center `(114,432)`, height 22 px) vs its
+  chams silhouette component `x=111..123 y=427..448` (center `(117,438)`,
+  height 21 px); enemy `#9` projected `head=(822,374) feet=(822,417)` (center
+  `(822,396)`, height 43 px) vs silhouette `x=813..836 y=372..417` (center
+  `(824,394)`, height 45 px). Screenshot `g3.png` shows the boxes/tracers sitting
+  directly on the red silhouettes.
+- **Death suppression:** on the death screen (respawn timer, local `hp=0`) a
+  synchronized capture (`g2.png`, state `frame=1755`) showed **no** ESP boxes or
+  tracers drawn although the chams helper still coloured an enemy silhouette; the
+  overlay clears and resumes only after respawn.
 - **ADS gate:** holding right mouse (`xdotool mousedown 3`) changed
-  `local_ads=0.000 -> 0.994 -> 1.000` and `fov=60.00 -> 40.56 -> 40.02`;
-  releasing reset to hip-fire values. The aimbot only runs when
-  `local_ads >= /tmp/cmaim_ads_min`.
-- **Closest-to-crosshair aim (final build):** `/tmp/cmaim_fov=60`, smooth `0.3`,
-  local ADS held. Pre-aim state `frame=10029`: `yaw=233.87 pitch=0.01
-  local_ads=0.000`; alive enemies `#3 ang=34.3 hp=30`, `#5 ang=54.2 hp=3`,
-  `#4 ang=63.3 hp=8` (others farther). After RMB down, `frame=10053`:
-  `local_ads=1.000 fov=40.45`; after `/tmp/cmaim_aim` for 0.7 s, `frame=10098`:
-  `yaw=267.90 pitch=1.89 local_ads=1.000 fov=40.00` and target `#3` moved to
-  `ang=0.2 head=(804,453)` — centered on the 800,450 crosshair, while the
-  closest-alive candidate was `#3` (34.3° vs 54.2°/63.3°). An earlier independent
-  run also moved `#5` from `ang=20.5` to `3.3` with `yaw 69.30 -> 53.22`.
-- **Projection/overlay alignment:** captured match frame `verify2.png` (bright
-  scene, local alive) with state frame `2958` had an alive enemy target projected at
-  `head=(1244,404) feet=(1244,470)`; its green chams silhouette pixels occupied
-  `x=1213..1268, y=442..510` (height 68 px, box height 68 px). With the final
-  `CAMERA_Y_OFFSET=0.93`, `EYE_HEIGHT=1.54`, `HEAD_TOP=0.02` constants the projected
-  box becomes `x≈1244, y≈443..511`, matching the silhouette within ~2 px. Earlier
-  bright captures (`esp_aligned.png` / `state_aligned.txt`) also show ESP boxes at
-  the projected state coordinates over the live game with no black overlay.
-- **Performance:** caching the `PlayerRoot` `ClassInfo` instead of calling
-  `find_classes` over ~46k classes twice per frame, and clearing only the previous
-  frame’s rectangles instead of a full-screen XRender fill, raised the loop from
-  ~10 fps to ~60 fps (state frame counter +60/s live). `make test` (7 cmread + 9 chams +
-  4 projection + 5 aim tests), `make lint`, and `make build` all pass.
+  `local_ads=0.000 -> 1.000` and `fov=60.00 -> 40.04`; releasing reset to hip-fire
+  values. The aimbot only runs when `local_ads >= /tmp/cmaim_ads_min`.
+- **Closest-to-crosshair aim (clean build):** capture `a1` (`frame=3630`):
+  `cam=(33.973,-3.184,-60.897) yaw=138.46 pitch=0.13 fov=40.04 local_ads=1.000`;
+  alive enemy `#2` was the closest-to-crosshair target at `ang=9.0°
+  head=(644,333)` (others 42°/53°+), and the aimbot moved the camera to
+  `a2` (`frame=3672`): `yaw=126.16 pitch=-9.39 fov=40.00 local_ads=1.000`, target
+  `#2 ang=3.1° head=(739,422)` while both players were moving. Screenshot `a2.png`
+  shows the enemy silhouette at the crosshair and the in-game kill feed
+  `CLEAR KILL — ONE SHOT, ONE KILL +125 XP`, confirming live engagement and hit.
+  Earlier aim runs against stationary targets converged to `ang≈0.2–0.4°`
+  (`head=(793,447)`/`(804,453)` against the `(800,450)` crosshair).
+- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 8 cmaim
+  (5 aim + 3 state-parser) tests; `make lint` and `make build` pass on the final
+  workspace.

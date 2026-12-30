@@ -34,11 +34,15 @@ const OFF_ARRAY_DATA: usize = 0x20;
 const OFF_PLAYER_STATIC_MYPLAYER: usize = 0x8;
 const OFF_PLAYER_STATIC_ALLPLAYERS: usize = 0x18;
 const OFF_PLAYER_CAMERA_CONTROLLER: usize = 0x48;
+const OFF_CAMERA_WORLD_ROT: usize = 0x114;
+const OFF_CAMERA_RENDER_CAMERA: usize = 0x210;
+const OFF_CAMERA_FOV: usize = 0x248;
+/// Render camera pose: (position, forward, up, right, vertical FOV).
+type CameraPose = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32);
 const OFF_PLAYER_HEALTH: usize = 0xb8;
 const OFF_PLAYER_POSITION: usize = 0x110;
 /// PlayerHealth._lastKnowHealth (i32, 0 while dead/respawning).
 const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
-const OFF_CAMERA_TARGET_POS: usize = 0x1f0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
 const OFF_OBJECT_CACHED_PTR: usize = 0x10;
 
@@ -146,6 +150,9 @@ pub struct Chams {
     comp_get_game_object: *mut c_void,
     go_get_layer: *mut c_void,
     transform_get_position: *mut c_void,
+    transform_get_forward: *mut c_void,
+    transform_get_right: *mut c_void,
+    transform_get_up: *mut c_void,
     /// Renderer wrappers from the last `FindObjectsOfTypeAll` snapshot, kept
     /// alive by rooting the managed array (`renderers_array_handle`).
     all_renderers: Vec<*mut c_void>,
@@ -236,6 +243,9 @@ impl Chams {
         let comp_get_game_object = api.method(component_cls, "get_gameObject", 0);
         let go_get_layer = api.method(game_object_cls, "get_layer", 0);
         let transform_get_position = api.method(transform_cls, "get_position", 0);
+        let transform_get_forward = api.method(transform_cls, "get_forward", 0);
+        let transform_get_right = api.method(transform_cls, "get_right", 0);
+        let transform_get_up = api.method(transform_cls, "get_up", 0);
         let layer_mask_cls = api.find_class(images, core, "UnityEngine", "LayerMask");
         let layer_to_name = api.method(layer_mask_cls, "LayerToName", 1);
         // Linecast(Vector3 start, Vector3 end, int layerMask, QueryTriggerInteraction)
@@ -290,6 +300,9 @@ impl Chams {
             comp_get_game_object,
             go_get_layer,
             transform_get_position,
+            transform_get_forward,
+            transform_get_right,
+            transform_get_up,
             all_renderers: Vec::new(),
             renderers_array_handle: std::ptr::null_mut(),
             old_renderers_array_handle: std::ptr::null_mut(),
@@ -336,6 +349,10 @@ impl Chams {
             }
         }
         self.ticks += 1;
+        if self.ticks % 2 == 0 {
+            self.publish_camera_state();
+            self.publish_players_state();
+        }
         // Work roughly every 4th Update call; Update can run many times per frame.
         if self.ticks % 4 != 0 {
             return;
@@ -641,7 +658,10 @@ impl Chams {
         let mut positions: Vec<Option<[f32; 3]>> = Vec::with_capacity(players.len());
         let mut alive: Vec<bool> = Vec::with_capacity(players.len());
         for &p in players {
-            positions.push(self.player_position(p));
+            positions.push(
+                self.player_transform_position(p)
+                    .or_else(|| self.player_position(p)),
+            );
             alive.push(self.player_alive(p));
         }
         let current_set: HashSet<usize> = self.all_renderers.iter().map(|&r| r as usize).collect();
@@ -763,22 +783,138 @@ impl Chams {
         }
     }
 
-    /// World position of the local camera (CameraController._targetPos @0x1F0).
-    unsafe fn camera_position(&self, local: *mut c_void) -> Option<[f32; 3]> {
+    /// Read the real render Camera transform: (position, forward, up, right) and FOV.
+    unsafe fn render_camera_pose(&self, local: *mut c_void) -> Option<CameraPose> {
         if local.is_null() {
             return None;
         }
-        let cam = *((local as *const u8).add(OFF_PLAYER_CAMERA_CONTROLLER) as *const usize);
-        if cam == 0 {
+        let ctrl = *((local as *const u8).add(OFF_PLAYER_CAMERA_CONTROLLER) as *const *mut c_void);
+        if ctrl.is_null() {
+            return None;
+        }
+        let rcam = *((ctrl as *const u8).add(OFF_CAMERA_RENDER_CAMERA) as *const *mut c_void);
+        if rcam.is_null() {
+            return None;
+        }
+        let tr = self.invoke0(self.comp_get_transform, rcam);
+        if tr.is_null() {
+            return None;
+        }
+        let read_box = |boxed: *mut c_void| -> Option<[f32; 3]> {
+            if boxed.is_null() {
+                return None;
+            }
+            let mut v = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (boxed as *const u8).add(0x10),
+                v.as_mut_ptr() as *mut u8,
+                12,
+            );
+            if v.iter().all(|x| x.is_finite()) {
+                Some(v)
+            } else {
+                None
+            }
+        };
+        let p = read_box(self.invoke0(self.transform_get_position, tr))?;
+        let mut fwd = read_box(self.invoke0(self.transform_get_forward, tr));
+        let mut up = read_box(self.invoke0(self.transform_get_up, tr));
+        let mut right = read_box(self.invoke0(self.transform_get_right, tr));
+        if fwd.is_none() || up.is_none() || right.is_none() {
+            let mut rot = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (ctrl as *const u8).add(OFF_CAMERA_WORLD_ROT),
+                rot.as_mut_ptr() as *mut u8,
+                12,
+            );
+            let yaw = rot[1].to_radians();
+            let pitch = rot[0].to_radians();
+            let (cy, sy, cp, sp) = (yaw.cos(), yaw.sin(), pitch.cos(), pitch.sin());
+            fwd = Some([sy * cp, -sp, cy * cp]);
+            up = Some([sy * sp, cp, cy * sp]);
+            right = Some([cy, 0.0, -sy]);
+        }
+        let fov = *((ctrl as *const u8).add(OFF_CAMERA_FOV) as *const f32);
+        Some((
+            p,
+            fwd.unwrap(),
+            up.unwrap(),
+            right.unwrap(),
+            if (10.0..=170.0).contains(&fov) {
+                fov
+            } else {
+                60.0
+            },
+        ))
+    }
+
+    /// World position of the real render camera (used for visibility linecasts).
+    unsafe fn camera_position(&self, local: *mut c_void) -> Option<[f32; 3]> {
+        self.render_camera_pose(local).map(|x| x.0)
+    }
+
+    /// Publish actual per-player transforms (and local/alive flags) for the
+    /// external ESP/aimbot helper. Written atomically to
+    /// /tmp/cm_players_state.txt on the main thread.
+    unsafe fn publish_players_state(&self) {
+        let players = self.read_players();
+        let local = self.local_player();
+        let mut body = String::new();
+        for p in players {
+            if let Some(pos) = self.player_transform_position(p) {
+                body.push_str(&format!(
+                    "player {:x} {:.4} {:.4} {:.4} {} {}\n",
+                    p as usize,
+                    pos[0],
+                    pos[1],
+                    pos[2],
+                    if p == local { 1 } else { 0 },
+                    if self.player_alive(p) { 1 } else { 0 }
+                ));
+            }
+        }
+        let tmp = "/tmp/cm_players_state.tmp";
+        let dst = "/tmp/cm_players_state.txt";
+        if std::fs::write(tmp, body).is_ok() {
+            let _ = std::fs::rename(tmp, dst);
+        }
+    }
+
+    /// Publish the live render camera pose for the external ESP/aimbot helper.
+    /// Written atomically to /tmp/cm_camera_state.txt on the main thread.
+    unsafe fn publish_camera_state(&self) {
+        let local = self.local_player();
+        let Some((p, fwd, up, right, fov)) = self.render_camera_pose(local) else {
+            return;
+        };
+        let body = format!(
+            "pos {:.4} {:.4} {:.4}\nfwd {:.4} {:.4} {:.4}\nup {:.4} {:.4} {:.4}\nright {:.4} {:.4} {:.4}\nfov {:.4}\n",
+            p[0], p[1], p[2], fwd[0], fwd[1], fwd[2], up[0], up[1], up[2], right[0], right[1], right[2], fov
+        );
+        let tmp = "/tmp/cm_camera_state.tmp";
+        let dst = "/tmp/cm_camera_state.txt";
+        if std::fs::write(tmp, body).is_ok() {
+            let _ = std::fs::rename(tmp, dst);
+        }
+    }
+
+    /// Actual current world position of the player's PlayerRoot Transform (feet),
+    /// read through the IL2CPP API; the network/heard position field can be stale.
+    unsafe fn player_transform_position(&self, p: *mut c_void) -> Option<[f32; 3]> {
+        if p.is_null() {
+            return None;
+        }
+        let tr = self.invoke0(self.comp_get_transform, p);
+        if tr.is_null() {
+            return None;
+        }
+        let pb = self.invoke0(self.transform_get_position, tr);
+        if pb.is_null() {
             return None;
         }
         let mut pos = [0f32; 3];
-        std::ptr::copy_nonoverlapping(
-            (cam + OFF_CAMERA_TARGET_POS) as *const u8,
-            pos.as_mut_ptr() as *mut u8,
-            12,
-        );
-        if pos.iter().all(|v| v == &0.0) || !pos.iter().all(|v| v.is_finite()) {
+        std::ptr::copy_nonoverlapping((pb as *const u8).add(0x10), pos.as_mut_ptr() as *mut u8, 12);
+        if !pos.iter().all(|v| v.is_finite()) {
             return None;
         }
         Some(pos)
