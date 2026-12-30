@@ -9,7 +9,9 @@ overlay/src/projection.rs world→screen pinhole projection
 cmaim/src/main.rs         memory readers, ESP loop, selftest, state file consumers
 cmaim/src/aim.rs          pure aim math: ADS gate, closest-to-crosshair selection, mouse delta
 cmaim/src/radar.rs        pure 2D radar math: camera-relative rotation, range clamp, rim projection
+cmaim/src/gamepad.rs      Xbox evdev left-trigger (ADS) reader with reconnect recovery
 cmaim/src/x11.rs          X11/XTest relative mouse motion
+cmaim/src/bin/cmaim-settings.rs  GTK4 settings + launcher GUI, TUI and CLI
 ```
 
 Security/scope: `cmaim` reads `/proc/<pid>/mem` read-only (`O_RDONLY`, root needed while
@@ -43,12 +45,42 @@ alpha compositing (`PictOpSrc` clear to alpha 0; `PictOpOver` for primitives). T
 keeps the game fully visible underneath instead of an opaque black window; the
 window has an empty XShape input region so it stays click-through.
 
+## Settings GUI + launcher
+
+`cmaim-settings` is a native GTK4 Rust program (`cmaim-settings` / desktop icon
+**Combat Master Aimbot**):
+
+- **Launch / Restart Game + Inject** runs `~/cm.sh` in a terminal (starts the
+  game if needed, injects chams, starts cmaim with ESP + aimbot).
+- **Aimbot**: aim height above feet with presets (Stomach `0.85`, Chest `1.00`,
+  Upper `1.20`, Head `1.50`), target FOV, smoothing, sensitivity, ADS threshold.
+- **CHAMS Colors**: color pickers for in-sight (visible, default `#00FF00`) and
+  behind-walls (occluded, default `#FF1414`) colors, applied live.
+- Changes write the `/tmp` control files below immediately; no restart needed.
+
+CLI examples:
+
+```sh
+cmaim-settings --show
+cmaim-settings aim-height 1.05
+cmaim-settings --set visible-color "#00FFFF"
+cmaim-settings --set occluded-color "#FF00FF"
+cmaim-settings --tui      # terminal menu
+cmaim-settings --reset
+```
+
+Desktop icons created in `~/Desktop`: **Combat Master Aimbot** (opens the GUI)
+and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
+
 ## Control files (opt-in, created at runtime)
 
 | path | meaning |
 |---|---|
 | `/tmp/cmaim_enabled` | overlay + ADS aimbot active (exists = on) |
 | `/tmp/cmaim_aim_off` | optional: disable aimbot while keeping ESP (exists = off) |
+| `/tmp/cmaim_aim_height` | aim point height above feet in metres (default `1.00`) |
+| `/tmp/cmchams_visible_color` | CHAMS in-sight color, `#RRGGBB` (default `#00FF00`) |
+| `/tmp/cmchams_occluded_color` | CHAMS behind-wall color, `#RRGGBB` (default `#FF1414`) |
 | `/tmp/cmaim_fov` | target FOV cone in degrees (default `25`) |
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
@@ -204,6 +236,11 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   alone (`canted=true want_ads=false local_ads=0.000`) gave `aim=None`, while
   holding the ADS trigger in canted stance (`canted=true`, physical `pad=true`,
   `local_ads` rising) engages via the evdev trigger gate.
-- **Tests:** `make test` passes 7 cmread + 9 chams + 4 projection + 16 cmaim
-  (7 aim + 3 state-parser + 5 radar + 1 gamepad) tests; `make lint` and
-  `make build` pass on the final workspace.
+- **Settings GUI/CLI:** `cmaim-settings` GTK4 window verified live (shows game/cmaim
+  status, aim height presets/spin, aimbot tuning, CHAMS color pickers, launch
+  button); CLI color/aim-height changes were observed live in
+  `/tmp/cmchams.log` (`color update: occluded/visible`) and cmaim applies
+  `/tmp/cmaim_aim_height` every frame.
+- **Tests:** `make test` passes 7 cmread + 10 chams + 4 projection + 16 cmaim
+  + 2 cmaim-settings tests; `make lint` and `make build` pass on the final
+  workspace.

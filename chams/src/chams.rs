@@ -173,6 +173,8 @@ pub struct Chams {
     material_enemy: *mut c_void,
     material_visible: *mut c_void,
     materials_ready: bool,
+    occluded_color: [f32; 4],
+    visible_color: [f32; 4],
 
     /// Renderer pointer -> material last assigned.
     applied_renderers: HashMap<usize, *mut c_void>,
@@ -319,6 +321,14 @@ impl Chams {
             material_enemy: std::ptr::null_mut(),
             material_visible: std::ptr::null_mut(),
             materials_ready: false,
+            occluded_color: crate::materials::read_color_file(
+                crate::materials::PATH_OCCLUDED_COLOR,
+                crate::materials::COLOR_OCCLUDED,
+            ),
+            visible_color: crate::materials::read_color_file(
+                crate::materials::PATH_VISIBLE_COLOR,
+                crate::materials::COLOR_VISIBLE,
+            ),
             applied_renderers: HashMap::new(),
             original_materials: HashMap::new(),
             visibility_state: HashMap::new(),
@@ -339,7 +349,10 @@ impl Chams {
     /// Must be called from the Unity main thread with a valid IL2CPP domain.
     pub unsafe fn on_frame(&mut self) {
         if !self.materials_ready {
-            match self.factory.create_materials() {
+            match self
+                .factory
+                .create_materials(self.occluded_color, self.visible_color)
+            {
                 Some(mats) => {
                     self.material_enemy = mats[0];
                     self.material_visible = mats[1];
@@ -349,6 +362,9 @@ impl Chams {
             }
         }
         self.ticks += 1;
+        if self.ticks % 60 == 0 {
+            self.refresh_colors();
+        }
         if self.ticks % 2 == 0 {
             self.publish_camera_state();
             self.publish_players_state();
@@ -358,6 +374,37 @@ impl Chams {
             return;
         }
         self.tick();
+    }
+
+    /// Re-read color override files and update the live materials in place.
+    unsafe fn refresh_colors(&mut self) {
+        if !self.materials_ready {
+            return;
+        }
+        let occ = crate::materials::read_color_file(
+            crate::materials::PATH_OCCLUDED_COLOR,
+            crate::materials::COLOR_OCCLUDED,
+        );
+        if occ != self.occluded_color {
+            self.occluded_color = occ;
+            self.factory.set_material_color(self.material_enemy, occ);
+            log_line(&format!(
+                "color update: occluded=({:.2},{:.2},{:.2})",
+                occ[0], occ[1], occ[2]
+            ));
+        }
+        let vis = crate::materials::read_color_file(
+            crate::materials::PATH_VISIBLE_COLOR,
+            crate::materials::COLOR_VISIBLE,
+        );
+        if vis != self.visible_color {
+            self.visible_color = vis;
+            self.factory.set_material_color(self.material_visible, vis);
+            log_line(&format!(
+                "color update: visible=({:.2},{:.2},{:.2})",
+                vis[0], vis[1], vis[2]
+            ));
+        }
     }
 
     unsafe fn invoke0(&self, method: *mut c_void, obj: *mut c_void) -> *mut c_void {

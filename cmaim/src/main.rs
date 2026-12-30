@@ -10,9 +10,10 @@
 //! Control files (create/remove them while it runs):
 //!   /tmp/cmaim_enabled   turn ESP overlay + ADS aimbot on (exists = on)
 //!   /tmp/cmaim_aim_off   disable aimbot while keeping ESP (exists = off)
+//!   /tmp/cmaim_aim_height aim point height above feet in metres (default 1.00)
 //!   /tmp/cmaim_fov       target FOV degrees (default 25)
 //!   /tmp/cmaim_smooth    aim smoothing 0..1 (default 0.25)
-//!   /tmp/cmaim_sens      mouse counts per degree (default 4.0)
+//!   /tmp/cmaim_sens      mouse counts per degree (default 5.7)
 //!
 //! Usage: `sudo cmaim [--pid PID] [--display :0]`
 
@@ -144,6 +145,18 @@ fn apply_actual_positions(players: &mut [PlayerTarget]) {
             p.head = Vec3::new(pos.x, pos.y + EYE_HEIGHT, pos.z);
             p.aim = Vec3::new(pos.x, pos.y + CHEST_HEIGHT, pos.z);
         }
+    }
+}
+
+/// Apply the live aim-point height (metres above the feet) to all targets.
+fn apply_aim_height(players: &mut [PlayerTarget], aim_height: f32) {
+    let h = if aim_height.is_finite() {
+        aim_height.clamp(0.2, 1.8)
+    } else {
+        CHEST_HEIGHT
+    };
+    for p in players.iter_mut() {
+        p.aim = Vec3::new(p.feet.x, p.feet.y + h, p.feet.z);
     }
 }
 
@@ -589,6 +602,10 @@ fn main() {
     if opts.selftest {
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
+        apply_aim_height(
+            &mut players,
+            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT),
+        );
         let cam = game.camera();
         println!("selftest pid={} players={}", game.pid, players.len());
         if let Some(c) = cam {
@@ -644,6 +661,10 @@ fn main() {
         }
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
+        apply_aim_height(
+            &mut players,
+            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT),
+        );
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame

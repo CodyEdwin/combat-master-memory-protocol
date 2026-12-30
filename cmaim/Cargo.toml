@@ -9,6 +9,10 @@ license = "MIT"
 name = "cmaim"
 path = "src/main.rs"
 
+[[bin]]
+name = "cmaim-settings"
+path = "src/bin/cmaim-settings.rs"
+
 [dependencies]
 cmread = { path = ".." }
 cmoverlay = { path = "../overlay" }

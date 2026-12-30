@@ -15,6 +15,52 @@ use crate::log::{log_line, log_once};
 pub const COLOR_OCCLUDED: [f32; 4] = [1.0, 0.08, 0.08, 1.0];
 /// Colour for a part in line of sight (RGBA, green #00FF00).
 pub const COLOR_VISIBLE: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+/// Live color override files (hex `#RRGGBB`, `rgb(r,g,b)` or `r,g,b`).
+pub const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
+pub const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
+
+/// Parse a user color string into linear-ish RGBA floats in 0..=1.
+pub fn parse_color(text: &str) -> Option<[f32; 4]> {
+    let t = text.trim();
+    let hex = t
+        .strip_prefix('#')
+        .or_else(|| t.strip_prefix("0x"))
+        .or_else(|| t.strip_prefix("0X"));
+    if let Some(h) = hex {
+        if h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&h[0..2], 16).ok()? as f32 / 255.0;
+            let g = u8::from_str_radix(&h[2..4], 16).ok()? as f32 / 255.0;
+            let b = u8::from_str_radix(&h[4..6], 16).ok()? as f32 / 255.0;
+            return Some([r, g, b, 1.0]);
+        }
+        return None;
+    }
+    let inner = t
+        .strip_prefix("rgb(")
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(t);
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut rgb = [0f32; 3];
+    for (i, p) in parts.iter().enumerate() {
+        let v = p.parse::<f32>().ok()?;
+        if !v.is_finite() || !(0.0..=255.0).contains(&v) {
+            return None;
+        }
+        rgb[i] = v / 255.0;
+    }
+    Some([rgb[0], rgb[1], rgb[2], 1.0])
+}
+
+/// Read a color override file, falling back to `default`.
+pub fn read_color_file(path: &str, default: [f32; 4]) -> [f32; 4] {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| parse_color(&s))
+        .unwrap_or(default)
+}
 /// Overlay render queue: drawn after opaque geometry and transparents.
 pub const RENDER_QUEUE_OVERLAY: i32 = 4000;
 /// `UnityEngine.Rendering.CompareFunction.Always`.
@@ -112,7 +158,11 @@ impl MaterialFactory {
     ///
     /// # Safety
     /// Main thread only.
-    pub unsafe fn create_materials(&mut self) -> Option<[*mut c_void; 2]> {
+    pub unsafe fn create_materials(
+        &mut self,
+        occluded: [f32; 4],
+        visible: [f32; 4],
+    ) -> Option<[*mut c_void; 2]> {
         // Release roots from previous match's materials before building new ones.
         for h in self.handles.drain(..) {
             if !h.is_null() {
@@ -127,7 +177,7 @@ impl MaterialFactory {
         }
         self.handles.push(shader_handle);
         let mut mats = [std::ptr::null_mut(); 2];
-        for (i, color) in [COLOR_OCCLUDED, COLOR_VISIBLE].into_iter().enumerate() {
+        for (i, color) in [occluded, visible].into_iter().enumerate() {
             mats[i] = self.build_material(shader, color);
             if mats[i].is_null() {
                 return None;
@@ -147,6 +197,24 @@ impl MaterialFactory {
             mats[0], mats[1], handles[0], handles[1]
         ));
         Some(mats)
+    }
+
+    /// Update a live material's `_Color` property (used when the settings GUI
+    /// changes CHAMS colors while the game is running).
+    pub unsafe fn set_material_color(&mut self, mat: *mut c_void, color: [f32; 4]) {
+        if mat.is_null() {
+            return;
+        }
+        let name = self.api.new_managed_string("_Color");
+        let mut col = color;
+        let mut params = [name, col.as_mut_ptr() as *mut c_void];
+        let (_, exc) = self.api.invoke(self.set_color, mat, &mut params);
+        if !exc.is_null() {
+            log_once(
+                "setcolor-exc-live",
+                "live Material.SetColor raised a managed exception",
+            );
+        }
     }
 
     unsafe fn find_supported_shader(&self) -> Option<*mut c_void> {
@@ -303,5 +371,26 @@ impl MaterialFactory {
         if !parts.is_empty() {
             log_line(&format!("material {mat:p} state: {}", parts.join(" ")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_rgb_and_rgb_function_colors() {
+        let c = parse_color("#FF8000").unwrap();
+        assert!(
+            (c[0] - 1.0).abs() < 1e-3 && (c[1] - 128.0 / 255.0).abs() < 1e-3 && c[2].abs() < 1e-3
+        );
+        let c = parse_color("rgb(0, 255, 128)").unwrap();
+        assert!(
+            c[0].abs() < 1e-3 && (c[1] - 1.0).abs() < 1e-3 && (c[2] - 128.0 / 255.0).abs() < 1e-3
+        );
+        let c = parse_color("255, 0, 0").unwrap();
+        assert!((c[0] - 1.0).abs() < 1e-3 && c[1].abs() < 1e-3 && c[2].abs() < 1e-3);
+        assert!(parse_color("#12").is_none());
+        assert!(parse_color("nope").is_none());
     }
 }
