@@ -1,0 +1,402 @@
+//! cmaim — external ESP overlay + aimbot assist for Combat Master.
+//!
+//! Modular components:
+//! - `memory`: /proc/<pid>/mem readers and live PlayerRoot/Camera decoding
+//! - `x11`: X11 display + XTest relative mouse input (aimbot)
+//! - `projection` (cmoverlay): world to screen projection
+//! - `drawing`: box/health/tracer drawing decisions
+//!
+//! The process is opt-in and reads memory read-only (via root `/proc/<pid>/mem`).
+//! Control files (create/remove them while it runs):
+//!   /tmp/cmaim_enabled   turn ESP overlay on (exists = on)
+//!   /tmp/cmaim_aim       turn aimbot on (exists = on)
+//!   /tmp/cmaim_fov       target FOV degrees (default 25)
+//!   /tmp/cmaim_smooth    aim smoothing 0..1 (default 0.25)
+//!   /tmp/cmaim_sens      mouse counts per degree (default 4.0)
+//!
+//! Usage: `sudo cmaim [--pid PID] [--display :0]`
+
+#![allow(dead_code, unused_imports)]
+
+mod x11;
+
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::Duration;
+
+use cmoverlay::projection::{Camera, Vec3, AIM_HEIGHT};
+use cmread::mem::{LiveMem, Memory};
+use cmread::procfs::discover_pid;
+
+const OFF_PLAYER_CAMERA_CONTROLLER: u64 = 0x48;
+const OFF_PLAYER_HEALTH: u64 = 0xb8;
+const OFF_PLAYER_POS: u64 = 0x110;
+const OFF_HEALTH_LAST_KNOWN: u64 = 0xd0;
+const OFF_CAMERA_TARGET_POS: u64 = 0x1f0;
+const OFF_CAMERA_TARGET_ROT: u64 = 0x1fc;
+const OFF_CAMERA_FOV: u64 = 0x248;
+const OFF_CAMERA_WORLD_ROT: u64 = 0x114;
+
+const COL_ENEMY: u32 = 0xFF4040;
+const COL_TEAM: u32 = 0x40A0FF;
+const COL_HEALTH: u32 = 0x40FF40;
+const COL_HEAD: u32 = 0xFFFF40;
+const COL_TRACER: u32 = 0xFFFFFF;
+
+#[derive(Default)]
+#[allow(dead_code)]
+struct Opts {
+    pid: Option<i32>,
+    display: String,
+}
+
+fn parse_args() -> Opts {
+    let mut o = Opts {
+        display: ":0".into(),
+        ..Default::default()
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pid" => {
+                i += 1;
+                o.pid = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--display" => {
+                i += 1;
+                if let Some(d) = args.get(i) {
+                    o.display = d.clone();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    o
+}
+
+fn read_f32(path: &str, default: f32) -> f32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(default)
+}
+
+fn exists(path: &str) -> bool {
+    Path::new(path).exists()
+}
+
+fn read_vec3(mem: &dyn Memory, addr: u64) -> Option<[f32; 3]> {
+    let b = mem.read_vec(addr, 12).ok()?;
+    let v = [
+        f32::from_le_bytes(b[0..4].try_into().ok()?),
+        f32::from_le_bytes(b[4..8].try_into().ok()?),
+        f32::from_le_bytes(b[8..12].try_into().ok()?),
+    ];
+    if v.iter().all(|x| x.is_finite()) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn list_elements(mem: &dyn Memory, list: u64) -> Vec<u64> {
+    if list == 0 {
+        return Vec::new();
+    }
+    let items = mem.read_u64(list + 0x10).unwrap_or(0);
+    let size = mem.read_u32(list + 0x18).unwrap_or(0) as usize;
+    if items == 0 || size == 0 || size > 256 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(size);
+    for i in 0..size {
+        if let Ok(v) = mem.read_u64(items + 0x20 + (i as u64) * 8) {
+            if v != 0 {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+fn read_players(mem: &dyn Memory, classes: &[cmread::il2cpp::ClassInfo]) -> Vec<PlayerTarget> {
+    let Some(pr) =
+        cmread::il2cpp::find_classes(classes, "CombatMaster.Battle.Gameplay.Player.PlayerRoot")
+            .into_iter()
+            .next()
+            .or_else(|| {
+                cmread::il2cpp::find_classes(classes, "PlayerRoot")
+                    .into_iter()
+                    .next()
+            })
+            .cloned()
+    else {
+        return Vec::new();
+    };
+    if pr.static_fields == 0 {
+        return Vec::new();
+    }
+    let my_player = mem.read_u64(pr.static_fields + 0x8).unwrap_or(0);
+    let all = mem.read_u64(pr.static_fields + 0x18).unwrap_or(0);
+    let roots = list_elements(mem, all);
+    let mut out = Vec::new();
+    for root in roots {
+        let Some(pos) = read_vec3(mem, root + OFF_PLAYER_POS) else {
+            continue;
+        };
+        if pos.iter().all(|v| *v == 0.0) {
+            continue;
+        }
+        let hp_ptr = mem.read_u64(root + OFF_PLAYER_HEALTH).unwrap_or(0);
+        let hp = if hp_ptr != 0 {
+            mem.read_i32(hp_ptr + OFF_HEALTH_LAST_KNOWN).unwrap_or(0)
+        } else {
+            0
+        };
+        out.push(PlayerTarget {
+            root,
+            is_local: root == my_player,
+            pos: Vec3::new(pos[0], pos[1], pos[2]),
+            hp,
+            head: Vec3::new(pos[0], pos[1] + AIM_HEIGHT, pos[2]),
+            feet: Vec3::new(pos[0], pos[1], pos[2]),
+        });
+    }
+    out
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+struct PlayerTarget {
+    root: u64,
+    is_local: bool,
+    pos: Vec3,
+    hp: i32,
+    head: Vec3,
+    feet: Vec3,
+}
+
+struct LiveGame {
+    pid: i32,
+    mem: LiveMem,
+    classes: Vec<cmread::il2cpp::ClassInfo>,
+    class_scan_frame: u64,
+}
+
+impl LiveGame {
+    fn open(pid: i32) -> Result<Self, String> {
+        let mem = LiveMem::open(pid)?;
+        let classes = cmread::il2cpp::scan_classes(&mem);
+        Ok(Self {
+            pid,
+            mem,
+            classes,
+            class_scan_frame: 0,
+        })
+    }
+
+    fn maybe_rescan(&mut self, frame: u64) {
+        if frame.saturating_sub(self.class_scan_frame) >= 600 {
+            self.class_scan_frame = frame;
+            self.classes = cmread::il2cpp::scan_classes(&self.mem);
+        }
+    }
+
+    fn camera(&self) -> Option<Camera> {
+        let pr = cmread::il2cpp::find_classes(
+            &self.classes,
+            "CombatMaster.Battle.Gameplay.Player.PlayerRoot",
+        )
+        .into_iter()
+        .next()?;
+        if pr.static_fields == 0 {
+            return None;
+        }
+        let my_player = self.mem.read_u64(pr.static_fields + 0x8).ok()?;
+        if my_player == 0 {
+            return None;
+        }
+        let cam_ptr = self
+            .mem
+            .read_u64(my_player + OFF_PLAYER_CAMERA_CONTROLLER)
+            .ok()?;
+        if cam_ptr == 0 {
+            return None;
+        }
+        let pos = read_vec3(&self.mem, cam_ptr + OFF_CAMERA_TARGET_POS)?;
+        let rot = read_vec3(&self.mem, cam_ptr + OFF_CAMERA_WORLD_ROT)?;
+        let fov = self.mem.read_f32(cam_ptr + OFF_CAMERA_FOV).unwrap_or(60.0);
+        Some(Camera {
+            pos: Vec3::new(pos[0], pos[1], pos[2]),
+            yaw_deg: rot[1],
+            pitch_deg: rot[0],
+            fov_deg: if (20.0..=150.0).contains(&fov) {
+                fov
+            } else {
+                60.0
+            },
+            width: 1600.0,
+            height: 900.0,
+        })
+    }
+}
+
+fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTarget]) {
+    for t in targets {
+        if t.is_local || t.hp <= 0 {
+            continue;
+        }
+        let en = t.feet;
+        let head = t.head;
+        let (Some(feet_p), Some(head_p)) = (cam.project(en), cam.project(head)) else {
+            continue;
+        };
+        let h = (feet_p.y - head_p.y).abs().max(8.0);
+        let w = (h * 0.45).max(4.0);
+        let x = head_p.x - w * 0.5;
+        let y = head_p.y.min(feet_p.y);
+        unsafe {
+            overlay.draw_rect(
+                x as i32,
+                y as i32,
+                w as i32,
+                h as i32,
+                if t.hp > 0 { COL_ENEMY } else { COL_TEAM },
+                false,
+            );
+            let hf = t.hp.clamp(0, 100) as f32 / 100.0;
+            overlay.draw_rect(
+                (x - 4.0) as i32,
+                y as i32,
+                if hf > 0.05 { 2 } else { 1 },
+                (h * hf) as i32,
+                COL_HEALTH,
+                true,
+            );
+            overlay.draw_rect(
+                (head_p.x - 2.0) as i32,
+                (head_p.y - 2.0) as i32,
+                4,
+                4,
+                COL_HEAD,
+                true,
+            );
+            overlay.draw_line(
+                (cam.width * 0.5) as i32,
+                (cam.height * 0.5) as i32,
+                feet_p.x as i32,
+                feet_p.y as i32,
+                COL_TRACER,
+            );
+        }
+    }
+}
+
+fn aim_step(cam: &Camera, targets: &[PlayerTarget], input: &mut Option<x11::XInput>) {
+    let fov_lim = read_f32("/tmp/cmaim_fov", 25.0);
+    let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
+    let sens = read_f32("/tmp/cmaim_sens", 4.0).max(0.05);
+    let mut best: Option<(&PlayerTarget, f32)> = None;
+    for t in targets {
+        if t.is_local || t.hp <= 0 {
+            continue;
+        }
+        let ang = cam.angle_deg(t.head);
+        if ang <= fov_lim && best.map(|(_, b)| ang < b).unwrap_or(true) {
+            best = Some((t, ang));
+        }
+    }
+    let Some((t, _)) = best else {
+        return;
+    };
+    let Some(sp) = cam.project(t.head) else {
+        return;
+    };
+    let (cx, cy) = (cam.width * 0.5, cam.height * 0.5);
+    let dx = (sp.x - cx) * smooth / sens;
+    let dy = (sp.y - cy) * smooth / sens;
+    if dx.abs() > 0.05 || dy.abs() > 0.05 {
+        if let Some(inp) = input.as_mut() {
+            unsafe {
+                inp.relative_motion(dx.round() as i32, dy.round() as i32);
+            }
+        }
+    }
+}
+
+fn main() {
+    let opts = parse_args();
+    let pid = match opts.pid.or_else(|| discover_pid().ok()) {
+        Some(p) => p,
+        None => {
+            eprintln!("cmaim: Combat Master not running (pass --pid)");
+            std::process::exit(1);
+        }
+    };
+    let mut game = match LiveGame::open(pid) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("cmaim: PID {pid}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut overlay = match unsafe { cmoverlay::Overlay::open(&opts.display) } {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("cmaim: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut input = unsafe { x11::XInput::open(&opts.display) }.ok();
+    if input.is_none() {
+        eprintln!("cmaim: XTest input unavailable; aimbot disabled");
+    }
+    let mut frame: u64 = 0;
+    loop {
+        if !exists("/tmp/cmaim_enabled") {
+            unsafe {
+                overlay.clear();
+                overlay.flush();
+            }
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        game.maybe_rescan(frame);
+        let players = read_players(&game.mem, &game.classes);
+        let cam = match game.camera() {
+            Some(c) => c,
+            None => {
+                unsafe {
+                    overlay.clear();
+                    overlay.flush();
+                }
+                frame += 1;
+                thread::sleep(Duration::from_millis(16));
+                continue;
+            }
+        };
+        unsafe {
+            overlay.clear();
+        }
+        draw_esp(&mut overlay, &cam, &players);
+        unsafe {
+            overlay.flush();
+        }
+        if exists("/tmp/cmaim_aim") && input.is_some() {
+            aim_step(&cam, &players, &mut input);
+        }
+        frame += 1;
+        if frame % 300 == 0 {
+            eprintln!(
+                "cmaim: pid={} frame={} players={}",
+                game.pid,
+                frame,
+                players.len()
+            );
+        }
+        thread::sleep(Duration::from_millis(16));
+    }
+}

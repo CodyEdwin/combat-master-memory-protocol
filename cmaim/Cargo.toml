@@ -1,0 +1,14 @@
+[package]
+name = "cmaim"
+version = "0.1.0"
+edition = "2021"
+description = "External ESP overlay + aimbot assist for Combat Master (opt-in, modular)"
+license = "MIT"
+
+[[bin]]
+name = "cmaim"
+path = "src/main.rs"
+
+[dependencies]
+cmread = { path = ".." }
+cmoverlay = { path = "../overlay" }

@@ -1,0 +1,15 @@
+[package]
+name = "cmoverlay"
+version = "0.1.0"
+edition = "2021"
+description = "External X11 overlay ESP for Combat Master (click-through, pure-Rust X11 FFI)"
+license = "MIT"
+
+[lib]
+name = "cmoverlay"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
