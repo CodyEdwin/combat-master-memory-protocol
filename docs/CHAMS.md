@@ -284,6 +284,7 @@ silent-aim hook (see `docs/ESP_AIMBOT.md`) on first resolve.
 make build      # cargo build --release in repo root, chams/, overlay/ and cmaim/
 make test       # cargo test in repo root (7 cmread), chams/ (13 chams), overlay/ (6) and cmaim/ (24)
 make lint       # cargo clippy --all-targets -- -D warnings in all four crates
+make fmt-check  # cargo fmt --check in all four crates
 ```
 
 ## Usage

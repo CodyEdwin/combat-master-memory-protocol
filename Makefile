@@ -2,7 +2,7 @@ PATH := $(HOME)/.cargo/bin:$(PATH)
 CARGO ?= cargo
 CHAMS_DIR := chams
 
-.PHONY: all build test run clean fmt lint cmaim overlay
+.PHONY: all build test run clean fmt fmt-check lint cmaim overlay
 
 all: build
 
@@ -38,6 +38,12 @@ fmt:
 	cd $(CHAMS_DIR) && $(CARGO) fmt
 	cd overlay && $(CARGO) fmt
 	cd cmaim && $(CARGO) fmt
+
+fmt-check:
+	$(CARGO) fmt --check
+	cd $(CHAMS_DIR) && $(CARGO) fmt --check
+	cd overlay && $(CARGO) fmt --check
+	cd cmaim && $(CARGO) fmt --check
 
 lint:
 	$(CARGO) clippy --all-targets -- -D warnings

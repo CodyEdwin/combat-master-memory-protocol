@@ -100,11 +100,7 @@ pub fn select_target_locked(
 
 /// Rank alive non-local candidates inside `fov_deg` by angle to the crosshair
 /// (closest first). Used by the in-game aim debug HUD to show current/next target.
-pub fn rank_targets(
-    cam: &Camera,
-    candidates: &[AimCandidate],
-    fov_deg: f32,
-) -> Vec<(usize, f32)> {
+pub fn rank_targets(cam: &Camera, candidates: &[AimCandidate], fov_deg: f32) -> Vec<(usize, f32)> {
     let mut ranked: Vec<(usize, f32)> = candidates
         .iter()
         .enumerate()

@@ -235,7 +235,11 @@ fn apply_cli_value(settings: &mut Settings, key: &str, raw: &str) -> Result<Stri
         write_toggle(PATH_CANTED_ADS, on).map_err(|e| e.to_string())?;
         return Ok(format!(
             "ADS mode: {}",
-            if on { "Canted ADS (gun sideways)" } else { "Regular ADS" }
+            if on {
+                "Canted ADS (gun sideways)"
+            } else {
+                "Regular ADS"
+            }
         ));
     }
     if key == "silent" {
@@ -356,7 +360,11 @@ fn interactive_tui() -> io::Result<()> {
         );
         println!(
             " 10) Toggle ADS mode (currently {})",
-            if load_settings().canted_ads { "CANTED" } else { "REGULAR" }
+            if load_settings().canted_ads {
+                "CANTED"
+            } else {
+                "REGULAR"
+            }
         );
         println!("  0) Exit");
         print!("Choose: ");
@@ -450,7 +458,12 @@ fn interactive_tui() -> io::Result<()> {
             }
             "10" => {
                 let next = !settings.canted_ads;
-                apply_cli_value(&mut settings, "canted-ads", if next { "canted" } else { "regular" }).map(Some)
+                apply_cli_value(
+                    &mut settings,
+                    "canted-ads",
+                    if next { "canted" } else { "regular" },
+                )
+                .map(Some)
             }
             _ => {
                 println!("Unknown option.");
@@ -835,7 +848,11 @@ fn run_gui() -> bool {
         heading(main_box, "Aimbot");
         let s = load_settings();
         let aim_height = spin_new(0.0, 4.0, 1.0, 0, s.aim_preset as f64);
-        row(main_box, "Aim area (0 Head 1 Neck 2 Chest 3 Stomach 4 Legs)", aim_height);
+        row(
+            main_box,
+            "Aim area (0 Head 1 Neck 2 Chest 3 Stomach 4 Legs)",
+            aim_height,
+        );
         let presets = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         let preset_label = gtk_label_new(cstr("Presets:").as_ptr());
         gtk_label_set_xalign(preset_label, 0.0);

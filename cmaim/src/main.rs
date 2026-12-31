@@ -890,13 +890,7 @@ const TARGET_LABEL_H: i32 = 48;
 const NEXT_LABEL_W: i32 = 350;
 const NEXT_LABEL_H: i32 = 28;
 
-unsafe fn draw_ring(
-    overlay: &mut cmoverlay::Overlay,
-    cx: i32,
-    cy: i32,
-    r: i32,
-    rgb: u32,
-) {
+unsafe fn draw_ring(overlay: &mut cmoverlay::Overlay, cx: i32, cy: i32, r: i32, rgb: u32) {
     let segs = 20;
     let mut prev: Option<(i32, i32)> = None;
     for i in 0..=segs {
@@ -960,15 +954,9 @@ fn target_label(dbg: &AimDebug) -> (Vec<(String, u32)>, String) {
     let Some(t) = &dbg.target else {
         return (Vec::new(), String::new());
     };
-    let line1 = format!(
-        "TARGET  ANG {:>4.1}  DIST {:>4.1}M",
-        t.angle, t.dist
-    );
+    let line1 = format!("TARGET  ANG {:>4.1}  DIST {:>4.1}M", t.angle, t.dist);
     let line2 = if let Some(dir) = dbg.shot_dir {
-        format!(
-            "SILENT SHOT DIR  {:+.3} {:+.3} {:+.3}",
-            dir.x, dir.y, dir.z
-        )
+        format!("SILENT SHOT DIR  {:+.3} {:+.3} {:+.3}", dir.x, dir.y, dir.z)
     } else if dbg.mouse_delta != (0, 0) {
         format!(
             "MOUSE AIM  DX {}  DY {}",
@@ -978,10 +966,7 @@ fn target_label(dbg: &AimDebug) -> (Vec<(String, u32)>, String) {
         "AIMBOT TARGET LOCKED".to_string()
     };
     let key = format!("{line1}|{line2}");
-    (
-        vec![(line1, COL_AIM_TARGET), (line2, 0xFFD54F)],
-        key,
-    )
+    (vec![(line1, COL_AIM_TARGET), (line2, 0xFFD54F)], key)
 }
 
 fn next_label(dbg: &AimDebug) -> (String, String) {
@@ -1060,10 +1045,8 @@ fn main() {
     }
     let mut menu_cache_key = String::new();
     let mut menu_input = MenuInputState::default();
-    let target_label_surface =
-        unsafe { overlay.create_surface(TARGET_LABEL_W, TARGET_LABEL_H) };
-    let next_label_surface =
-        unsafe { overlay.create_surface(NEXT_LABEL_W, NEXT_LABEL_H) };
+    let target_label_surface = unsafe { overlay.create_surface(TARGET_LABEL_W, TARGET_LABEL_H) };
+    let next_label_surface = unsafe { overlay.create_surface(NEXT_LABEL_W, NEXT_LABEL_H) };
     let mut target_label_key = String::new();
     let mut next_label_key = String::new();
     let mut frame: u64 = 0;
@@ -1129,8 +1112,7 @@ fn main() {
             || local
                 .map(|p| p.want_ads || p.want_canted_ads || p.ads > 0.05)
                 .unwrap_or(false);
-        let toggle_signal =
-            (ads_held && pad_buttons.right_stick_click) || keys.toggle;
+        let toggle_signal = (ads_held && pad_buttons.right_stick_click) || keys.toggle;
         if edge(toggle_signal, &mut menu_input.prev_toggle) {
             menu.handle(menu::Action::Toggle);
         }
@@ -1172,10 +1154,7 @@ fn main() {
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
         let silent = read_silent_flag(SILENT_FLAG_PATH);
-        let aim_enabled = local_alive
-            && cam_valid
-            && !menu.open
-            && !exists("/tmp/cmaim_aim_off");
+        let aim_enabled = local_alive && cam_valid && !menu.open && !exists("/tmp/cmaim_aim_off");
         let mut aim_debug = AimDebug {
             silent,
             trigger_held,
@@ -1226,12 +1205,7 @@ fn main() {
                                 && tgt_key != target_label_key
                                 && frame % 4 == 0
                             {
-                                render_label_surface(
-                                    &overlay,
-                                    surf,
-                                    &tgt_lines,
-                                    COL_AIM_TARGET,
-                                );
+                                render_label_surface(&overlay, surf, &tgt_lines, COL_AIM_TARGET);
                                 target_label_key = tgt_key.clone();
                             }
                             let lx = if px + 18 + TARGET_LABEL_W > overlay.width - 8 {
@@ -1240,7 +1214,8 @@ fn main() {
                                 px + 18
                             }
                             .clamp(8, (overlay.width - TARGET_LABEL_W - 8).max(8));
-                            let ly = (py - 62).clamp(8, (overlay.height - TARGET_LABEL_H - 8).max(8));
+                            let ly =
+                                (py - 62).clamp(8, (overlay.height - TARGET_LABEL_H - 8).max(8));
                             overlay.composite_surface(surf, lx, ly);
                         }
                     }

@@ -405,5 +405,5 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   (Xbox right trigger `ABS_RZ` / left mouse / `PlayerAutoFire._isWantFire`) is
   included in the silent-aim gate.
 - **Tests:** `make test` passes 7 cmread + 13 chams + 6 overlay + 22 cmaim
-  + 2 cmaim-settings tests (50 total); `make lint` and `make build` pass on the
-  final workspace.
+  + 2 cmaim-settings tests (50 total); `make lint`, `make fmt-check` and
+  `make build` pass on the final workspace.

@@ -337,7 +337,8 @@ impl Chams {
         } else {
             api.method(mesh_filter_cls, "get_sharedMesh", 0)
         };
-        let go_get_component = api.method_with_param_kind(game_object_cls, "GetComponent", 1, 0, 0x12);
+        let go_get_component =
+            api.method_with_param_kind(game_object_cls, "GetComponent", 1, 0, 0x12);
         let mesh_filter_type = if mesh_filter_cls.is_null() {
             std::ptr::null_mut()
         } else {
@@ -366,7 +367,8 @@ impl Chams {
         let array_create_instance = if array_cls.is_null() {
             std::ptr::null_mut()
         } else {
-            let with_int = api.method_with_param_kind(array_cls, "CreateInstance", 2, 1, TYPE_KIND_I4);
+            let with_int =
+                api.method_with_param_kind(array_cls, "CreateInstance", 2, 1, TYPE_KIND_I4);
             if with_int.is_null() {
                 api.method(array_cls, "CreateInstance", 2)
             } else {
@@ -585,7 +587,10 @@ impl Chams {
             }
             let page = addr & !0xfff;
             if mprotect(page as *mut c_void, 0x1000, 7) != 0 {
-                log_once("mprotect-canted-fail", "mprotect failed for canted ADS patch");
+                log_once(
+                    "mprotect-canted-fail",
+                    "mprotect failed for canted ADS patch",
+                );
                 return;
             }
             let mut saved = Vec::with_capacity(changes.len());
@@ -616,16 +621,24 @@ impl Chams {
         }
         let mut n = len as i32;
         let mut params = [self.int32_type, &mut n as *mut i32 as *mut c_void];
-        let (ret, exc) =
-            self.api
-                .invoke(self.array_create_instance, std::ptr::null_mut(), &mut params);
+        let (ret, exc) = self.api.invoke(
+            self.array_create_instance,
+            std::ptr::null_mut(),
+            &mut params,
+        );
         if !exc.is_null() || ret.is_null() {
             return None;
         }
         Some(ret)
     }
 
-    unsafe fn set_mesh_indices(&self, mesh: *mut c_void, arr: *mut c_void, topology: i32, sub: i32) -> bool {
+    unsafe fn set_mesh_indices(
+        &self,
+        mesh: *mut c_void,
+        arr: *mut c_void,
+        topology: i32,
+        sub: i32,
+    ) -> bool {
         if self.mesh_set_indices.is_null() || mesh.is_null() || arr.is_null() {
             return false;
         }
@@ -734,9 +747,7 @@ impl Chams {
             for sub in 0..count {
                 let mut s_arg = sub;
                 let mut params = [&mut s_arg as *mut i32 as *mut c_void];
-                let (tri, exc) = self
-                    .api
-                    .invoke(self.mesh_get_triangles, mesh, &mut params);
+                let (tri, exc) = self.api.invoke(self.mesh_get_triangles, mesh, &mut params);
                 if !exc.is_null() || tri.is_null() {
                     continue;
                 }

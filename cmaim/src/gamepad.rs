@@ -141,13 +141,7 @@ impl Gamepad {
             }
             let file = self.file.as_ref()?;
             let mut bits = [0u8; KEY_BITS_LEN];
-            let r = unsafe {
-                ioctl(
-                    file.as_raw_fd(),
-                    eviocgkey(KEY_BITS_LEN),
-                    bits.as_mut_ptr(),
-                )
-            };
+            let r = unsafe { ioctl(file.as_raw_fd(), eviocgkey(KEY_BITS_LEN), bits.as_mut_ptr()) };
             if r >= 0 {
                 return Some(bits);
             }

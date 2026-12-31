@@ -261,7 +261,6 @@ pub struct Overlay {
 // Raw X pointers; Overlay is only used from its owning thread.
 unsafe impl Send for Overlay {}
 
-
 /// Cached offscreen ARGB surface (e.g. the in-game menu panel).
 pub struct Surface {
     pub pixmap: c_ulong,
@@ -840,8 +839,7 @@ impl Overlay {
             surface.width as c_uint,
             surface.height as c_uint,
         );
-        self.last_rects
-            .push((x, y, surface.width, surface.height));
+        self.last_rects.push((x, y, surface.width, surface.height));
     }
 
     pub unsafe fn flush(&mut self) {

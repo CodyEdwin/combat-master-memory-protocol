@@ -38,6 +38,7 @@ Rust toolchain (1.101 in `~/.cargo/bin` here); zero external crates.
 make build        # cargo build --release in repo root (cmread), chams/, overlay/ and cmaim/
 make test         # cargo test in all four crates (offline unit tests)
 make lint         # cargo clippy --all-targets -- -D warnings in all four crates
+make fmt-check    # cargo fmt --check in all four crates
 ```
 
 ## Commands

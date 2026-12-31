@@ -132,9 +132,7 @@ fn read_hex(path: &str, default: &str) -> String {
         .ok()
         .map(|s| s.trim().to_ascii_uppercase())
         .filter(|s| {
-            s.len() == 7
-                && s.starts_with('#')
-                && s[1..].chars().all(|c| c.is_ascii_hexdigit())
+            s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
         })
         .unwrap_or_else(|| default.to_string())
 }
@@ -365,9 +363,11 @@ impl Menu {
             }
             Action::Up => {
                 if self.page == Page::Main {
-                    self.selected_main = (self.selected_main + self.row_count() - 1) % self.row_count();
+                    self.selected_main =
+                        (self.selected_main + self.row_count() - 1) % self.row_count();
                 } else {
-                    self.selected_sub = (self.selected_sub + self.row_count() - 1) % self.row_count();
+                    self.selected_sub =
+                        (self.selected_sub + self.row_count() - 1) % self.row_count();
                 }
                 true
             }
