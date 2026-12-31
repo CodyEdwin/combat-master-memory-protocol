@@ -14,6 +14,7 @@
 
 mod api;
 mod chams;
+mod cheats;
 mod hook;
 mod log;
 mod materials;

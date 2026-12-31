@@ -225,6 +225,18 @@ fn read_toggle(path: &str) -> bool {
     }
 }
 
+/// Silent aim defaults to ON when the control file has not been created yet
+/// (e.g. after a reboot wipes /tmp); an explicit "0" still turns it off.
+fn read_silent_flag(path: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            !(t == "0" || t == "false" || t == "off" || t == "no")
+        }
+        Err(_) => true,
+    }
+}
+
 fn write_silent_target(cam: &Camera, target: Vec3) {
     let rel = target.minus(cam.pos);
     let len = rel.length();
@@ -767,7 +779,7 @@ fn main() {
             .unwrap_or(false);
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
-        let silent = read_toggle(SILENT_FLAG_PATH);
+        let silent = read_silent_flag(SILENT_FLAG_PATH);
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
         if aim_enabled && (input.is_some() || silent) {

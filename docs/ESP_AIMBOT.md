@@ -18,8 +18,9 @@ cmaim/src/bin/cmaim-settings.rs  GTK4 settings + launcher GUI, TUI and CLI
 Security/scope: `cmaim` reads `/proc/<pid>/mem` read-only (`O_RDONLY`, root needed while
 `yama/ptrace_scope=1`). The overlay window uses `override_redirect` and an empty
 XShape input region, so clicks and keyboard input pass through to the game.
-Nothing is written to game memory; runtime state is exchanged only through the
-control files below.
+`chams` can apply opt-in live toggles from the control files below (currently
+the canted-ADS input-handler swap); `cmaim` itself only reads memory. Runtime
+state is exchanged through the control files below.
 
 ## Build and run
 
@@ -55,7 +56,8 @@ window has an empty XShape input region so it stays click-through.
   game if needed, injects chams, starts cmaim with ESP + aimbot).
 - **Aimbot**: aim height above feet with presets (Stomach `0.85`, Chest `1.00`,
   Upper `1.20`, Head `1.50`), target FOV, smoothing, sensitivity, ADS threshold,
-  and a **Silent aim** checkbox.
+  a **Silent aim** checkbox (default ON), and an **ADS mode** checkbox:
+  `Canted ADS (gun sideways)` checked vs `Regular ADS` unchecked.
 - **CHAMS Colors**: color pickers for in-sight (visible, default `#00FF00`) and
   behind-walls (occluded, default `#FF1414`) colors, applied live.
 - Changes write the `/tmp` control files below immediately; no restart needed.
@@ -73,6 +75,17 @@ the target direction while the view stays where the player is looking. When
 fire/ADS is released the target file is removed and the hook leaves shot
 directions untouched. Disable silent aim to restore view-moving aimbot behavior.
 
+## ADS stance toggle (regular vs canted)
+
+`PlayerArming.OnAdsInput(bool)` normally writes `IsWantAdsInput` at `+0x580`
+and clears `IsWantCantedAdsInput` at `+0x581`; `OnCantedAdsInput(bool)` does the
+reverse. When the GUI **Canted ADS** checkbox is checked (`/tmp/cmaim_canted_ads`
+= `1`), `chams` swaps the two displacement bytes in those two stores inside
+`OnAdsInput`, so holding the normal ADS trigger/button drives the canted-ADS
+input flag (gun sideways) with press/release semantics intact. Unchecking it
+restores the original handler. The aimbot ADS gate already accepts canted ADS
+(trigger held + `IsWantCantedAdsInput`).
+
 CLI examples:
 
 ```sh
@@ -80,6 +93,7 @@ cmaim-settings --show
 cmaim-settings aim-height 1.05
 cmaim-settings --set visible-color "#00FFFF"
 cmaim-settings --set occluded-color "#FF00FF"
+cmaim-settings canted-ads canted   # gun sideways; use "regular" to switch back
 cmaim-settings --tui      # terminal menu
 cmaim-settings --reset
 ```
@@ -100,7 +114,8 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
 | `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
-| `/tmp/cmaim_silent` | `1`/`on` = silent aim (bullet redirect, view still), `0`/off = normal view aimbot |
+| `/tmp/cmaim_silent` | `1`/`on` = silent aim (bullet redirect, view still), `0`/off = normal view aimbot (default ON when file absent) |
+| `/tmp/cmaim_canted_ads` | `1`/on = Canted ADS (gun sideways) via `OnAdsInput` swap, `0`/off = regular ADS |
 | `/tmp/cm_silent_target.txt` | written by cmaim: normalized shot direction for the chams silent-aim hook |
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
 | `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |

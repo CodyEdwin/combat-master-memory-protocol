@@ -19,6 +19,7 @@ const PATH_SMOOTH: &str = "/tmp/cmaim_smooth";
 const PATH_SENS: &str = "/tmp/cmaim_sens";
 const PATH_ADS_MIN: &str = "/tmp/cmaim_ads_min";
 const PATH_SILENT: &str = "/tmp/cmaim_silent";
+const PATH_CANTED_ADS: &str = "/tmp/cmaim_canted_ads";
 const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
 const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 
@@ -38,6 +39,7 @@ struct Settings {
     sens: f32,
     ads_min: f32,
     silent: bool,
+    canted_ads: bool,
     visible_color: &'static str,
     occluded_color: &'static str,
 }
@@ -50,7 +52,8 @@ impl Default for Settings {
             smooth: DEFAULT_SMOOTH,
             sens: DEFAULT_SENS,
             ads_min: DEFAULT_ADS_MIN,
-            silent: false,
+            silent: true,
+            canted_ads: false,
             visible_color: DEFAULT_VISIBLE_COLOR,
             occluded_color: DEFAULT_OCCLUDED_COLOR,
         }
@@ -131,6 +134,7 @@ fn load_settings() -> Settings {
         sens: read_f32(PATH_SENS, d.sens).clamp(0.05, 100.0),
         ads_min: read_f32(PATH_ADS_MIN, d.ads_min).clamp(0.0, 1.0),
         silent: read_toggle(PATH_SILENT),
+        canted_ads: read_toggle(PATH_CANTED_ADS),
         visible_color: Box::leak(vis.into_boxed_str()),
         occluded_color: Box::leak(occ.into_boxed_str()),
     }
@@ -143,6 +147,7 @@ fn save_aim_settings(s: &Settings) -> io::Result<()> {
     write_f32(PATH_SENS, s.sens)?;
     write_f32(PATH_ADS_MIN, s.ads_min)?;
     write_toggle(PATH_SILENT, s.silent)?;
+    write_toggle(PATH_CANTED_ADS, s.canted_ads)?;
     Ok(())
 }
 
@@ -181,6 +186,14 @@ fn print_settings() {
             "off"
         }
     );
+    println!(
+        "  ADS mode      : {}",
+        if s.canted_ads {
+            "Canted ADS (gun sideways)"
+        } else {
+            "Regular ADS"
+        }
+    );
     println!("  CHAMS visible : {}", s.visible_color);
     println!("  CHAMS occluded: {}", s.occluded_color);
 }
@@ -193,6 +206,7 @@ fn parse_key(key: &str) -> Option<&'static str> {
         "sens" | "sensitivity" => Some("sens"),
         "ads-min" | "ads" | "ads-threshold" => Some("ads-min"),
         "silent" | "silent-aim" => Some("silent"),
+        "canted-ads" | "canted" | "ads-mode" | "ads-stance" => Some("canted-ads"),
         "visible-color" | "visible" | "chams-visible" => Some("visible-color"),
         "occluded-color" | "occluded" | "chams-occluded" => Some("occluded-color"),
         _ => None,
@@ -200,6 +214,19 @@ fn parse_key(key: &str) -> Option<&'static str> {
 }
 
 fn apply_cli_value(settings: &mut Settings, key: &str, raw: &str) -> Result<String, String> {
+    if key == "canted-ads" {
+        let on = match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" | "canted" | "sideways" => true,
+            "0" | "off" | "false" | "no" | "regular" | "normal" => false,
+            _ => return Err("canted-ads must be canted/regular (or on/off)".into()),
+        };
+        settings.canted_ads = on;
+        write_toggle(PATH_CANTED_ADS, on).map_err(|e| e.to_string())?;
+        return Ok(format!(
+            "ADS mode: {}",
+            if on { "Canted ADS (gun sideways)" } else { "Regular ADS" }
+        ));
+    }
     if key == "silent" {
         let on = match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "on" | "true" | "yes" => true,
@@ -313,6 +340,10 @@ fn interactive_tui() -> io::Result<()> {
             "  9) Toggle Silent aim (currently {})",
             if load_settings().silent { "ON" } else { "off" }
         );
+        println!(
+            " 10) Toggle ADS mode (currently {})",
+            if load_settings().canted_ads { "CANTED" } else { "REGULAR" }
+        );
         println!("  0) Exit");
         print!("Choose: ");
         io::stdout().flush()?;
@@ -407,6 +438,10 @@ fn interactive_tui() -> io::Result<()> {
                 let next = !settings.silent;
                 apply_cli_value(&mut settings, "silent", if next { "on" } else { "off" }).map(Some)
             }
+            "10" => {
+                let next = !settings.canted_ads;
+                apply_cli_value(&mut settings, "canted-ads", if next { "canted" } else { "regular" }).map(Some)
+            }
             _ => {
                 println!("Unknown option.");
                 continue;
@@ -433,7 +468,8 @@ fn usage() {
          \tcmaim-settings --set <key> <value>  set one value\n\
          \tcmaim-settings <key> <value>        same as --set\n\
          Keys: aim-height (0.20-1.80), fov (1-180), smooth (0-1), sens, ads-min (0-1),\n\
-         \tsilent (on/off), visible-color (#RRGGBB), occluded-color (#RRGGBB)"
+         \tsilent (on/off), canted-ads (canted/regular), visible-color (#RRGGBB),
+         \toccluded-color (#RRGGBB)"
     );
 }
 
@@ -528,6 +564,7 @@ struct Ui {
     sens: *mut GtkSpinButton,
     ads_min: *mut GtkSpinButton,
     silent: *mut GtkWidget,
+    canted_ads: *mut GtkWidget,
     visible_color: *mut GtkColorDialogButton,
     occluded_color: *mut GtkColorDialogButton,
 }
@@ -587,8 +624,16 @@ fn status_text() -> String {
         "not running"
     };
     format!(
-        "Game: {game}   |   cmaim: {cmaim}\nAim height: {:.2} m   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nSilent aim: {}   |   CHAMS visible: {}   |   occluded: {}",
-        s.aim_height, s.fov, s.smooth, s.sens, s.ads_min, if s.silent { "ON" } else { "off" }, s.visible_color, s.occluded_color
+        "Game: {game}   |   cmaim: {cmaim}\nAim height: {:.2} m   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nSilent aim: {}   |   ADS mode: {}   |   CHAMS visible: {}   |   occluded: {}",
+        s.aim_height,
+        s.fov,
+        s.smooth,
+        s.sens,
+        s.ads_min,
+        if s.silent { "ON" } else { "off" },
+        if s.canted_ads { "CANTED" } else { "regular" },
+        s.visible_color,
+        s.occluded_color
     )
 }
 
@@ -656,6 +701,7 @@ extern "C" fn on_apply_aim(_btn: *mut GtkButton, data: *mut c_void) {
             sens: gtk_spin_button_get_value(ui.sens) as f32,
             ads_min: gtk_spin_button_get_value(ui.ads_min) as f32,
             silent: gtk_check_button_get_active(ui.silent) != 0,
+            canted_ads: gtk_check_button_get_active(ui.canted_ads) != 0,
             ..Settings::default()
         };
         if save_aim_settings(&s).is_ok() {
@@ -804,6 +850,11 @@ fn run_gui() -> bool {
         );
         gtk_check_button_set_active(silent, if s.silent { 1 } else { 0 });
         gtk_box_append(main_box, silent);
+        let canted_ads = gtk_check_button_new_with_label(
+            cstr("Canted ADS (gun sideways) — unchecked = regular ADS").as_ptr(),
+        );
+        gtk_check_button_set_active(canted_ads, if s.canted_ads { 1 } else { 0 });
+        gtk_box_append(main_box, canted_ads);
         let apply_aim = gtk_button_new_with_label(cstr("Apply Aimbot Settings").as_ptr());
         gtk_box_append(main_box, apply_aim);
 
@@ -843,6 +894,7 @@ fn run_gui() -> bool {
             sens: sens as *mut GtkSpinButton,
             ads_min: ads_min as *mut GtkSpinButton,
             silent,
+            canted_ads,
             visible_color: visible_color as *mut GtkColorDialogButton,
             occluded_color: occluded_color as *mut GtkColorDialogButton,
         }));
@@ -990,6 +1042,8 @@ mod tests {
         assert_eq!(parse_key("FOV"), Some("fov"));
         assert_eq!(parse_key("ads_min"), Some("ads-min"));
         assert_eq!(parse_key("silent"), Some("silent"));
+        assert_eq!(parse_key("canted-ads"), Some("canted-ads"));
+        assert_eq!(parse_key("ads_mode"), Some("canted-ads"));
         assert_eq!(parse_key("visible_color"), Some("visible-color"));
         assert_eq!(parse_key("occluded-color"), Some("occluded-color"));
         assert_eq!(parse_key("nope"), None);

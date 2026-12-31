@@ -23,7 +23,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-use crate::api::{object_class_name, Api, ImageInfo, OFF_CLASS_STATIC_FIELDS, TYPE_KIND_I4};
+use crate::api::{
+    object_class_name, Api, ImageInfo, MI_METHOD_PTR, OFF_CLASS_STATIC_FIELDS, TYPE_KIND_I4,
+};
 use crate::log::{log_line, log_once};
 use crate::materials::MaterialFactory;
 
@@ -45,6 +47,11 @@ const OFF_PLAYER_POSITION: usize = 0x110;
 const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
 const OFF_OBJECT_CACHED_PTR: usize = 0x10;
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+}
 
 /// Renderer layers that can belong to a player model: 14 Player,
 /// 15 PlayerRagdoll (the visible character body uses this layer while alive
@@ -177,6 +184,11 @@ pub struct Chams {
     occluded_color: [f32; 4],
     visible_color: [f32; 4],
 
+    // Live GUI toggles resolved at startup.
+    cheat_toggles: crate::cheats::Toggles,
+    cheat_on_ads_input: usize,
+    cheat_canted_patch: Option<Vec<(usize, u8)>>,
+
     /// Renderer pointer -> material last assigned.
     applied_renderers: HashMap<usize, *mut c_void>,
     /// Renderer pointer -> (original sharedMaterials slots, GC handles keeping
@@ -247,6 +259,18 @@ impl Chams {
             std::ptr::null_mut()
         } else {
             api.method(player_arming, "GetRandomSpreadDirection", 6)
+        };
+        let method_code = |mi: *mut c_void| -> usize {
+            if mi.is_null() {
+                0
+            } else {
+                *(mi.add(MI_METHOD_PTR) as *const usize)
+            }
+        };
+        let cheat_on_ads_input = if player_arming.is_null() {
+            0
+        } else {
+            method_code(api.method(player_arming, "OnAdsInput", 1))
         };
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
         let get_shared_materials = api.method(renderer_cls, "get_sharedMaterials", 0);
@@ -342,6 +366,9 @@ impl Chams {
                 crate::materials::PATH_VISIBLE_COLOR,
                 crate::materials::COLOR_VISIBLE,
             ),
+            cheat_toggles: crate::cheats::Toggles::default(),
+            cheat_on_ads_input,
+            cheat_canted_patch: None,
             applied_renderers: HashMap::new(),
             original_materials: HashMap::new(),
             visibility_state: HashMap::new(),
@@ -379,6 +406,10 @@ impl Chams {
             }
         }
         self.ticks += 1;
+        if self.ticks % 30 == 1 {
+            self.cheat_toggles = crate::cheats::Toggles::load();
+        }
+        self.apply_cheats();
         if self.ticks % 60 == 0 {
             self.refresh_colors();
         }
@@ -391,6 +422,69 @@ impl Chams {
             return;
         }
         self.tick();
+    }
+
+    /// Swap the two stores in PlayerArming.OnAdsInput so the normal ADS input
+    /// drives the canted-ADS input flag instead (and vice versa). Patching the
+    /// input handler keeps press/release semantics intact.
+    unsafe fn set_canted_ads_patch(&mut self, enable: bool) {
+        let addr = self.cheat_on_ads_input;
+        if addr == 0 {
+            return;
+        }
+        if enable {
+            if self.cheat_canted_patch.is_some() {
+                return;
+            }
+            let mut changes: Vec<(usize, u8)> = Vec::new();
+            for off in 0..0x200usize {
+                let p = addr + off;
+                let bytes = std::slice::from_raw_parts(p as *const u8, 7);
+                if bytes == [0x40, 0x88, 0xab, 0x80, 0x05, 0x00, 0x00] {
+                    // mov bpl, 0x580(rbx) -> mov bpl, 0x581(rbx)
+                    changes.push((p + 3, 0x81));
+                }
+                if bytes == [0xc6, 0x83, 0x81, 0x05, 0x00, 0x00, 0x00] {
+                    // movb $0, 0x581(rbx) -> movb $0, 0x580(rbx)
+                    changes.push((p + 2, 0x80));
+                }
+            }
+            if changes.len() != 2 {
+                log_once(
+                    "canted-patch-miss",
+                    "OnAdsInput byte pattern not found; canted ADS toggle unavailable",
+                );
+                return;
+            }
+            let page = addr & !0xfff;
+            if mprotect(page as *mut c_void, 0x1000, 7) != 0 {
+                log_once("mprotect-canted-fail", "mprotect failed for canted ADS patch");
+                return;
+            }
+            let mut saved = Vec::with_capacity(changes.len());
+            for &(p, new_b) in &changes {
+                let old_b = *(p as *const u8);
+                saved.push((p, old_b));
+                std::ptr::write_volatile(p as *mut u8, new_b);
+            }
+            let _ = mprotect(page as *mut c_void, 0x1000, 5);
+            self.cheat_canted_patch = Some(saved);
+            log_line("cheat patch canted ADS: OnAdsInput -> canted input");
+        } else if let Some(saved) = self.cheat_canted_patch.take() {
+            let page = addr & !0xfff;
+            if mprotect(page as *mut c_void, 0x1000, 7) == 0 {
+                for (p, old_b) in saved {
+                    std::ptr::write_volatile(p as *mut u8, old_b);
+                }
+                let _ = mprotect(page as *mut c_void, 0x1000, 5);
+                log_line("cheat unpatch canted ADS: regular ADS restored");
+            }
+        }
+    }
+
+    /// Apply live GUI toggles.
+    unsafe fn apply_cheats(&mut self) {
+        self.set_canted_ads_patch(self.cheat_toggles.canted_ads);
     }
 
     /// Re-read color override files and update the live materials in place.
