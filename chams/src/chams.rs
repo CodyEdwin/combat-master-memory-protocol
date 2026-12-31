@@ -48,6 +48,23 @@ const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
 const OFF_OBJECT_CACHED_PTR: usize = 0x10;
 
+/// UnityEngine.MeshTopology.Lines (Triangles=0, Quads=2, Lines=3,
+/// LineStrip=4, Points=5). Passed to Mesh.SetIndices for the wireframe view.
+const MESH_TOPOLOGY_LINES: i32 = 3;
+/// UnityEngine.MeshTopology.Triangles, used to restore the original submesh.
+const MESH_TOPOLOGY_TRIANGLES: i32 = 0;
+
+/// Expand a triangle index list into the Line topology index list for the
+/// wireframe view: every triangle (a, b, c) becomes the three edges
+/// (a, b, b, c, c, a). Pure so it can be unit tested without Unity.
+fn triangles_to_line_indices(triangles: &[i32]) -> Vec<i32> {
+    let mut out = Vec::with_capacity(triangles.len() * 2);
+    for &[a, b, c] in triangles.as_chunks::<3>().0 {
+        out.extend_from_slice(&[a, b, b, c, c, a]);
+    }
+    out
+}
+
 #[cfg(target_arch = "x86_64")]
 extern "C" {
     fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
@@ -195,6 +212,7 @@ pub struct Chams {
     mesh_filter_type: *mut c_void,
     mesh_get_submesh_count: *mut c_void,
     mesh_get_triangles: *mut c_void,
+    mesh_get_is_readable: *mut c_void,
     mesh_set_indices: *mut c_void,
     array_create_instance: *mut c_void,
     int32_type: *mut c_void,
@@ -315,6 +333,11 @@ impl Chams {
             std::ptr::null_mut()
         } else {
             api.method(mesh_cls, "GetTriangles", 1)
+        };
+        let mesh_get_is_readable = if mesh_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(mesh_cls, "get_isReadable", 0)
         };
         let mesh_set_indices = if mesh_cls.is_null() {
             std::ptr::null_mut()
@@ -446,6 +469,7 @@ impl Chams {
             mesh_filter_type,
             mesh_get_submesh_count,
             mesh_get_triangles,
+            mesh_get_is_readable,
             mesh_set_indices,
             array_create_instance,
             int32_type,
@@ -618,10 +642,18 @@ impl Chams {
             .flat_map(|v| v.iter().copied())
             .collect();
         let mut seen_types = 0usize;
+        let mut checked = 0usize;
+        let mut converted_now = 0usize;
+        let mut failed_set = 0usize;
+        let mut skipped_seen = 0usize;
+        let mut skipped_mesh = 0usize;
+        let mut skipped_tris = 0usize;
+        let mut skipped_unreadable = 0usize;
         for r in renderers {
             if r.is_null() || !is_alive(r) {
                 continue;
             }
+            checked += 1;
             let cls = object_class_name(r);
             if seen_types < 4 {
                 crate::log::log_once(
@@ -649,7 +681,12 @@ impl Chams {
             } else {
                 continue;
             };
-            if mesh.is_null() || self.wireframe_modified.contains(&(mesh as usize)) {
+            if mesh.is_null() {
+                skipped_mesh += 1;
+                continue;
+            }
+            if self.wireframe_modified.contains(&(mesh as usize)) {
+                skipped_seen += 1;
                 continue;
             }
             let cnt_ret = self.invoke0(self.mesh_get_submesh_count, mesh);
@@ -659,6 +696,19 @@ impl Chams {
             let count = *((cnt_ret as *const u8).add(0x10) as *const i32);
             if !(1..=16).contains(&count) {
                 continue;
+            }
+            // Unity gates Mesh.GetTriangles and Mesh.SetIndices on
+            // `isReadable` (internal `canAccess`): GetTriangles returns
+            // Array.Empty<int>() and SetIndices silently no-ops when the mesh
+            // has Read/Write disabled in its import settings. Player body
+            // meshes are non-readable in this build, so count them honestly
+            // instead of attempting a conversion that cannot succeed.
+            if !self.mesh_get_is_readable.is_null() {
+                let b = self.invoke0(self.mesh_get_is_readable, mesh);
+                if !b.is_null() && *((b as *const u8).add(0x10)) == 0 {
+                    skipped_unreadable += 1;
+                    continue;
+                }
             }
             let mut converted = false;
             for sub in 0..count {
@@ -672,6 +722,7 @@ impl Chams {
                 }
                 let len = *((tri as *const u8).add(0x18) as *const i32);
                 if len < 3 || len % 3 != 0 || len > 2_000_000 {
+                    skipped_tris += 1;
                     continue;
                 }
                 let Some(lines) = self.new_int_array(len as usize * 2) else {
@@ -681,29 +732,31 @@ impl Chams {
                     );
                     continue;
                 };
-                let src = (tri as *const u8).add(0x20) as *const i32;
+                let src = std::slice::from_raw_parts(
+                    (tri as *const u8).add(0x20) as *const i32,
+                    len as usize,
+                );
+                let line_indices = triangles_to_line_indices(src);
                 let dst = (lines as *mut u8).add(0x20) as *mut i32;
-                for t in 0..(len as usize / 3) {
-                    let a = *src.add(t * 3);
-                    let b = *src.add(t * 3 + 1);
-                    let c = *src.add(t * 3 + 2);
-                    let o = t * 6;
-                    *dst.add(o) = a;
-                    *dst.add(o + 1) = b;
-                    *dst.add(o + 2) = b;
-                    *dst.add(o + 3) = c;
-                    *dst.add(o + 4) = c;
-                    *dst.add(o + 5) = a;
-                }
-                if self.set_mesh_indices(mesh, lines, 2, sub) {
+                std::ptr::copy_nonoverlapping(line_indices.as_ptr(), dst, line_indices.len());
+                if self.set_mesh_indices(mesh, lines, MESH_TOPOLOGY_LINES, sub) {
                     let handle = (self.api.gchandle_new)(tri, 0);
                     self.wireframe_saved.push((mesh, sub, tri, handle));
                     converted = true;
+                    converted_now += 1;
+                } else {
+                    failed_set += 1;
                 }
             }
             if converted {
                 self.wireframe_modified.insert(mesh as usize);
             }
+        }
+        if converted_now > 0 || (checked > 0 && self.ticks % 300 == 0) {
+            log_line(&format!(
+                "wireframe pass: renderers={checked} converted_now={converted_now} total_saved={} failed_set={failed_set} skipped(mesh={skipped_mesh},unreadable={skipped_unreadable},seen={skipped_seen},tris={skipped_tris})",
+                self.wireframe_saved.len()
+            ));
         }
         if !self.wireframe_saved.is_empty() {
             crate::log::log_once(
@@ -713,6 +766,13 @@ impl Chams {
                     self.wireframe_saved.len()
                 ),
             );
+        } else if checked > 0 {
+            crate::log::log_once(
+                "wireframe-none",
+                &format!(
+                    "chams wireframe: no convertible mesh (renderers={checked}, unreadable={skipped_unreadable}); player meshes need Read/Write enabled"
+                ),
+            );
         }
     }
 
@@ -720,7 +780,7 @@ impl Chams {
         let saved = std::mem::take(&mut self.wireframe_saved);
         for (mesh, sub, orig, handle) in saved {
             if !mesh.is_null() && !orig.is_null() {
-                let _ = self.set_mesh_indices(mesh, orig, 0, sub);
+                let _ = self.set_mesh_indices(mesh, orig, MESH_TOPOLOGY_TRIANGLES, sub);
             }
             if !handle.is_null() {
                 (self.api.gchandle_free)(handle);
@@ -1819,5 +1879,29 @@ mod tests {
         let green = 0x2000usize as *mut c_void;
         assert_eq!(pick_material(true, red, green), green);
         assert_eq!(pick_material(false, red, green), red);
+    }
+
+    #[test]
+    fn wireframe_uses_unity_mesh_topology_lines_and_restores_triangles() {
+        // UnityEngine.MeshTopology: Triangles = 0, Quads = 2, Lines = 3,
+        // LineStrip = 4, Points = 5. Passing 2 (Quads) was the wireframe bug.
+        assert_eq!(MESH_TOPOLOGY_LINES, 3);
+        assert_eq!(MESH_TOPOLOGY_TRIANGLES, 0);
+        assert_ne!(MESH_TOPOLOGY_LINES, 2);
+    }
+
+    #[test]
+    fn triangles_expand_into_three_line_edges_per_triangle() {
+        assert_eq!(
+            triangles_to_line_indices(&[0, 1, 2]),
+            vec![0, 1, 1, 2, 2, 0]
+        );
+        assert_eq!(
+            triangles_to_line_indices(&[0, 1, 2, 2, 3, 0]),
+            vec![0, 1, 1, 2, 2, 0, 2, 3, 3, 0, 0, 2]
+        );
+        // Empty input stays empty; trailing partial triangle is ignored.
+        assert!(triangles_to_line_indices(&[]).is_empty());
+        assert_eq!(triangles_to_line_indices(&[7, 8]), Vec::<i32>::new());
     }
 }

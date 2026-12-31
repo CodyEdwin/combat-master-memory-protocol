@@ -22,14 +22,22 @@ IL2CPP API table to colour non-local player models part by part — green for pa
 line of sight, red through walls for parts behind geometry — running on the Unity main
 thread via a `GameClient.Update` trampoline.
 
+Two further optional companion crates build on it and are documented in
+[`docs/ESP_AIMBOT.md`](docs/ESP_AIMBOT.md): [`overlay/`](overlay), a transparent
+click-through X11 ARGB overlay with world→screen projection, and [`cmaim/`](cmaim),
+which draws ESP boxes/tracers/radar and runs an ADS-only aimbot (plus silent aim,
+an in-game mod menu and the `cmaim-settings` GTK4/TUI/CLI settings GUI).
+`scripts/cm.sh` (also installed as `~/cm.sh`) launches the game and wires both
+helpers up.
+
 ## Build
 
 Rust toolchain (1.101 in `~/.cargo/bin` here); zero external crates.
 
 ```sh
-make build        # cargo build --release in repo root (cmread) and chams/
-make test         # cargo test in repo root and chams/ (offline unit tests)
-make lint         # cargo clippy --all-targets -- -D warnings in both crates
+make build        # cargo build --release in repo root (cmread), chams/, overlay/ and cmaim/
+make test         # cargo test in all four crates (offline unit tests)
+make lint         # cargo clippy --all-targets -- -D warnings in all four crates
 ```
 
 ## Commands
@@ -109,9 +117,14 @@ once the runtime initializes them in a live match.
 
 ## Safety / scope
 
-* Read-only: `/proc/<pid>/mem` is opened `O_RDONLY`; no writes, no injection, no hooks.
-* No input synthesis; intended for private study of a game you own and protocol
-  documentation.
+* `cmread` is read-only: `/proc/<pid>/mem` is opened `O_RDONLY`; no writes, no injection, no hooks.
+* The optional companions (`chams/`, `overlay/`, `cmaim/`) are opt-in: `chams` is
+  explicitly loaded into the running process and patches its own frame callback;
+  `cmaim` reads memory read-only and synthesizes X11 input for the aimbot. None of
+  them run unless started (see `scripts/cm.sh`).
+* No anti-cheat evasion is implemented; offsets and class names are specific to the
+  target Combat Master Linux build. Intended for private study of a game you own and
+  protocol documentation.
 * `cmread` streams memory in 4–8 MB chunks and has a small resident set.
 
 ## Repository layout
@@ -123,8 +136,12 @@ src/il2cpp.rs   Unity 6000.3 Il2CppClass/FieldInfo recovery and scanning
 src/game.rs     reserved for game-specific reusable helpers
 src/main.rs     cmread CLI
 tests/core.rs   offline regression tests (synthetic image; no GB dumps in git)
-chams/          in-process CHAMS cdylib (api / materials / chams / hook / log modules)
-docs/           protocol, findings and CHAMS write-up
+chams/          in-process CHAMS cdylib (api / materials / chams / cheats / hook / log modules)
+overlay/        transparent click-through X11 ARGB overlay + world→screen projection
+cmaim/          external ESP/tracer/radar drawing, ADS-only aimbot, silent aim,
+                in-game mod menu, settings GUI (cmaim/src/bin/cmaim-settings.rs)
+scripts/        cm.sh — launch Combat Master, inject chams, start overlay + aimbot
+docs/           PROTOCOL.md, FINDINGS.md, CHAMS.md, ESP_AIMBOT.md
 ```
 
 ## License

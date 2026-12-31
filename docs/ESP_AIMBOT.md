@@ -56,9 +56,10 @@ window has an empty XShape input region so it stays click-through.
 
 - **Launch / Restart Game + Inject** runs `~/cm.sh` in a terminal (starts the
   game if needed, injects chams, starts cmaim with ESP + aimbot).
-- **Aimbot**: aim height above feet with presets (Stomach `0.85`, Chest `1.00`,
-  Upper `1.20`, Head `1.50`), target FOV, smoothing, sensitivity, ADS threshold,
-  a **Silent aim** checkbox (default ON), and an **ADS mode** checkbox:
+- **Aimbot**: **AIM AREA** preset cycle (`head`, `neck`, `chest`, `stomach`,
+  `legs`, stored in `/tmp/cmaim_aim_preset`, default `chest`), target FOV,
+  smoothing, sensitivity, ADS threshold, a **Silent aim** checkbox (default ON),
+  and an **ADS mode** checkbox:
   `Canted ADS (gun sideways)` checked vs `Regular ADS` unchecked.
 - **CHAMS Colors**: color pickers for in-sight (visible, default `#00FF00`) and
   behind-walls (occluded, default `#FF1414`) colors, applied live.
@@ -79,10 +80,10 @@ overlay (no external window, no game input grab):
   reported as `ABS_HAT0X`/`ABS_HAT0Y` evdev axes; buttons are read with
   `EVIOCGKEY` and axes with `EVIOCGABS` (same reconnect-safe fd handling as
   the trigger reader).
-- **Pages:** `MAIN MENU` → `AIMBOT` (aim height, FOV, smoothing, sensitivity,
+- **Pages:** `MAIN MENU` → `AIMBOT` (aim area, FOV, smoothing, sensitivity,
   ADS threshold, silent aim, ADS mode Regular/Canted), `CHAMS COLORS` (in-sight
-  and occluded color palette cycles), `SYSTEM` (aimbot enabled, reset defaults,
-  close menu). Every change is written live to the same `/tmp` control files
+  and occluded color palette cycles, wireframe mode), `SYSTEM` (aimbot enabled,
+  aim debug visuals, reset defaults, close menu). Every change is written live to the same `/tmp` control files
   used by the GUI/CLI, so both menus stay in sync on next reload.
 - **SYSTEM** also has an **AIM DEBUG VISUALS** toggle (`/tmp/cmaim_aim_debug`,
   default ON; menu or `echo 0 >/tmp/cmaim_aim_debug` to hide).
@@ -103,7 +104,7 @@ panel). Toggle in menu **SYSTEM → AIM DEBUG VISUALS** (`/tmp/cmaim_aim_debug`,
 default ON).
 
 - Every alive enemy red box has a small yellow crosshair at its exact aim point
-  (configured aim height, chest `1.00 m` by default).
+  (the selected aim-area preset, `chest` by default).
 - The active aimbot target has a cyan ring + large crosshair at its aim point,
   cyan corner brackets around its box, and a cyan dashed redirect line from the
   physical crosshair (screen center, marked with a small cyan ring) to the
@@ -152,11 +153,21 @@ and `cmaim-settings --set aim-area chest`). Bounds live-verified on PID 79164
 ### CHAMS wireframe mode
 
 Menu **CHAMS COLORS → WIREFRAME MODE** (`/tmp/cmaim_chams_wireframe`, default
-OFF) converts mapped player `SkinnedMeshRenderer.sharedMesh` submeshes to
-`MeshTopology.Lines` (original triangle index arrays saved/rooted and restored
-when toggled off or when players leave), so the green/red CHAMS material draws
-the actual player body triangle edges as a wireframe instead of a solid fill.
-visibility
+OFF) converts mapped player `SkinnedMeshRenderer.sharedMesh` / `MeshFilter.sharedMesh`
+submeshes to `MeshTopology.Lines` (Unity enum value `3`) — each triangle
+`(a, b, c)` becomes the three line indices `(a, b, b, c, c, a)` — and restores the
+original triangle index arrays when toggled off. The green/red CHAMS material
+then draws the triangle edges instead of a solid fill.
+
+**Live limitation (verified 2026-12-31, PID 449741):** Unity only allows
+`Mesh.GetTriangles` / `Mesh.SetIndices` when the mesh has *Read/Write enabled*
+(`Mesh.isReadable` / internal `canAccess`). The Combat Master player body meshes
+report `isReadable=0`, so `GetTriangles` returns an empty `Int32[]` and
+`SetIndices` silently no-ops. The helper now gates on `isReadable` up front and
+logs `chams wireframe: no convertible mesh (renderers=…, unreadable=…)`; only
+readable meshes (if any) are converted. Wireframe mode therefore does not render
+the non-readable player body in this build. The topology fix (`MESH_TOPOLOGY_LINES
+= 3`, unit-tested triangle→line expansion) is still correct for readable meshes.
 
 ### In-menu setting writes
 
@@ -196,7 +207,7 @@ CLI examples:
 
 ```sh
 cmaim-settings --show
-cmaim-settings aim-height 1.05
+cmaim-settings --set aim-area chest
 cmaim-settings --set visible-color "#00FFFF"
 cmaim-settings --set occluded-color "#FF00FF"
 cmaim-settings canted-ads canted   # gun sideways; use "regular" to switch back
@@ -213,7 +224,8 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 |---|---|
 | `/tmp/cmaim_enabled` | overlay + ADS aimbot active (exists = on) |
 | `/tmp/cmaim_aim_off` | optional: disable aimbot while keeping ESP (exists = off) |
-| `/tmp/cmaim_aim_height` | aim point height above feet in metres (default `1.00`) |
+| `/tmp/cmaim_aim_preset` | anatomical aim-area preset: `head`, `neck`, `chest`, `stomach`, `legs` (default `chest`) |
+| `/tmp/cmaim_chams_wireframe` | `1`/on = draw readable player meshes as a line wireframe, `0`/off = solid fill (default OFF when absent) |
 | `/tmp/cmchams_visible_color` | CHAMS in-sight color, `#RRGGBB` (default `#00FF00`) |
 | `/tmp/cmchams_occluded_color` | CHAMS behind-wall color, `#RRGGBB` (default `#FF1414`) |
 | `/tmp/cmaim_fov` | target FOV cone in degrees (default `25`) |
@@ -227,6 +239,7 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
 | `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |
 | `/tmp/cm_players_state.txt` | written by `chams`: `player <root> <x> <y> <z> <local> <alive>` actual Transform positions |
+| `/tmp/cm_player_bounds.txt` | written by `chams`: `bounds <hex root> <ymin> <ymax>` rendered body vertical bounds per player |
 
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, scaled by `_lastKnowHealth`) and head marker
@@ -376,15 +389,15 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   holding the ADS trigger in canted stance (`canted=true`, physical `pad=true`,
   `local_ads` rising) engages via the evdev trigger gate.
 - **Settings GUI/CLI:** `cmaim-settings` GTK4 window verified live (shows game/cmaim
-  status, aim height presets/spin, aimbot tuning, silent-aim checkbox, CHAMS
-  color pickers, launch button); CLI color/aim-height changes were observed live
+  status, aim-area preset selector, aimbot tuning, silent-aim checkbox, CHAMS
+  color pickers, launch button); CLI color changes were observed live
   in `/tmp/cmchams.log` (`color update: occluded/visible`) and cmaim applies
-  `/tmp/cmaim_aim_height` every frame.
+  `/tmp/cmaim_aim_preset` every frame.
 - **Silent aim:** hook installed live (`silent aim hook installed:
   method=... GetRandomSpreadDirection ...`) and verified in-match by the user
   with ADS shots (view stayed still, shots redirected). Hip-fire fire input
   (Xbox right trigger `ABS_RZ` / left mouse / `PlayerAutoFire._isWantFire`) is
   included in the silent-aim gate.
-- **Tests:** `make test` passes 7 cmread + 10 chams + 4 projection + 16 cmaim
-  + 2 cmaim-settings tests; `make lint` and `make build` pass on the final
-  workspace.
+- **Tests:** `make test` passes 7 cmread + 12 chams + 6 overlay + 22 cmaim
+  + 2 cmaim-settings tests (49 total); `make lint` and `make build` pass on the
+  final workspace.

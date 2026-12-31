@@ -10,7 +10,7 @@
 //! Control files (create/remove them while it runs):
 //!   /tmp/cmaim_enabled   turn ESP overlay + ADS aimbot on (exists = on)
 //!   /tmp/cmaim_aim_off   disable aimbot while keeping ESP (exists = off)
-//!   /tmp/cmaim_aim_height aim point height above feet in metres (default 1.00)
+//!   /tmp/cmaim_aim_preset aim area: head|neck|chest|stomach|legs (default chest)
 //!   /tmp/cmaim_fov       target FOV degrees (default 25)
 //!   /tmp/cmaim_smooth    aim smoothing 0..1 (default 0.25)
 //!   /tmp/cmaim_sens      mouse counts per degree (default 5.7)

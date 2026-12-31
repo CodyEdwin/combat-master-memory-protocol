@@ -27,13 +27,15 @@ chams/src/lib.rs        .init_array bootstrap: waits for IL2CPP, validates table
 chams/src/api.rs        IL2CPP API pointer-table access, RVA checks, class/method helpers
 chams/src/materials.rs  Hidden/Internal-Colored material factory (red + green, ZTest, renderQueue, GC roots)
 chams/src/chams.rs      player discovery, renderer→player mapping, per-part visibility, application
+chams/src/cheats.rs     live toggle control files (/tmp/cmaim_canted_ads, /tmp/cmaim_chams_wireframe)
 chams/src/hook.rs       main-thread trampoline on a per-frame Update MethodInfo
 chams/src/log.rs        minimal append-only file logger
 ```
 
 `cargo test` covers the pure parts: API table verification, slot coverage, managed
 string decoding, actor-layer filtering, health/dead classification, bounds sample
-points, visibility debounce and visibility→material choice.
+points, visibility debounce, visibility→material choice, mesh colour parsing and the
+wireframe topology constant + triangle→line index expansion.
 
 ## How it works
 
@@ -245,12 +247,42 @@ Occluder whitelist: `Default`, `ClimbingColl`, `Platforms`, `PlatformsActor`,
 `TriggerHittableSurface` → mask `0x81810001` (the same value is the fallback if the
 probe fails).
 
+### 7. Extra live features driven by control files
+
+`chams/src/cheats.rs` reads two toggle files on the main thread and the tick applies
+them through `Cheats` state (no restart needed):
+
+- **Canted ADS** (`/tmp/cmaim_canted_ads`): inline-patches the two displacement bytes
+  in `PlayerArming.OnAdsInput` that store into `IsWantAdsInput` (`+0x580`) and
+  `IsWantCantedAdsInput` (`+0x581`), so holding normal ADS drives the canted-ADS flag
+  (gun sideways). Unset restores the original bytes.
+- **Wireframe mode** (`/tmp/cmaim_chams_wireframe`): converts readable mapped
+  player `SkinnedMeshRenderer.sharedMesh` / `MeshFilter.sharedMesh` submeshes from
+  triangle topology to `MeshTopology.Lines` (Unity enum value `3`; note `2` is
+  `Quads`, which silently garbage-ifies the index buffer). Each triangle `(a, b, c)`
+  becomes the three line indices `(a, b, b, c, c, a)`; original triangle arrays are
+  GC-rooted and restored when the toggle is turned off or the match ends. Non-readable
+  meshes are skipped up front (`Mesh.isReadable`), because Unity's `GetTriangles`
+  returns an empty array and `SetIndices` is a silent no-op for them — the player body
+  meshes in this build are non-readable, so wireframe mode does not render them.
+
+The helper also publishes live state for the external overlay/aimbot (`cmaim`):
+
+- `/tmp/cm_camera_state.txt` — real render Camera pose (`pos/fwd/up/right/fov`)
+- `/tmp/cm_players_state.txt` — `player <root> <x> <y> <z> <local> <alive>` actual
+  Transform positions
+- `/tmp/cm_player_bounds.txt` — `bounds <hex root> <ymin> <ymax>` aggregated rendered
+  body vertical bounds (used for crouch-aware aim areas)
+
+`chams/src/hook.rs` additionally installs the inline `GetRandomSpreadDirection`
+silent-aim hook (see `docs/ESP_AIMBOT.md`) on first resolve.
+
 ## Build and test
 
 ```sh
-make build      # cargo build --release in repo root and chams/
-make test       # cargo test in repo root (7 cmread tests) and chams/ (9 chams tests)
-make lint       # cargo clippy --all-targets -- -D warnings in both crates
+make build      # cargo build --release in repo root, chams/, overlay/ and cmaim/
+make test       # cargo test in repo root (7 cmread), chams/ (12 chams), overlay/ (6) and cmaim/ (24)
+make lint       # cargo clippy --all-targets -- -D warnings in all four crates
 ```
 
 ## Usage
@@ -358,7 +390,20 @@ Validated live on `2026-12-29/30` against Combat Master `6000.3.29f1` on display
 - default raycast mask hit the target's own colliders — whitelist world layers from
   `LayerToName`;
 - per-player visibility made the whole model one colour — visibility is now evaluated
-  per Renderer bounds so parts in sight are green and occluded parts are red.
+  per Renderer bounds so parts in sight are green and occluded parts are red;
+- wireframe conversion passed `MeshTopology` value `2` (`Quads`) to `Mesh.SetIndices`,
+  so the line index buffer was interpreted as quads and the wireframe did not render —
+  corrected to `MESH_TOPOLOGY_LINES = 3` with a unit test asserting the enum values
+  and the triangle→line expansion;
+- wireframe conversion still could not affect the player body: Unity gates
+  `Mesh.GetTriangles` / `Mesh.SetIndices` on `canAccess` (`Mesh.isReadable`), and
+  Combat Master player body meshes report `isReadable=0` — `GetTriangles` returns an
+  empty `Int32[]` and `SetIndices` silently no-ops, so the earlier "N submeshes
+  converted" log overstated success. `wireframe_enable` now checks `isReadable` first,
+  counts unreadable meshes separately and logs `chams wireframe: no convertible mesh
+  (renderers=…, unreadable=…)` instead of claiming a conversion. Wireframe mode only
+  converts readable meshes; the player body requires Read/Write enabled in import
+  settings, which this build does not have.
 
 ## Limitations
 
