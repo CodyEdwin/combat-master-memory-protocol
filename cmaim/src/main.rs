@@ -24,11 +24,12 @@ mod gamepad;
 mod menu;
 mod radar;
 mod x11;
+mod xplobby;
 
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cmoverlay::projection::{Camera, Vec3, CHEST_HEIGHT, EYE_HEIGHT, HEAD_TOP};
 use cmread::mem::{LiveMem, Memory};
@@ -58,6 +59,9 @@ const COL_AIM_TARGET: u32 = 0x00FFD0;
 const COL_AIM_NEXT: u32 = 0xFF9000;
 
 const SILENT_FLAG_PATH: &str = "/tmp/cmaim_silent";
+/// XP Lobby opt-in: when this file exists, cmaim drives a private bot match
+/// unattended (synthesizes ADS/fire and taps requeue after the report).
+const XP_LOBBY_PATH: &str = "/tmp/cmaim_xp_lobby";
 const AIM_PRESET_PATH: &str = "/tmp/cmaim_aim_preset";
 const SILENT_TARGET_PATH: &str = "/tmp/cm_silent_target.txt";
 const SILENT_TARGET_TMP: &str = "/tmp/cm_silent_target.tmp";
@@ -1051,6 +1055,12 @@ fn main() {
     let mut next_label_key = String::new();
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
+    // XP Lobby unattended play (opt-in via /tmp/cmaim_xp_lobby).
+    let mut xp_autoplay = xplobby::AutoPlay::new(xplobby::Config::default());
+    let mut xp_prev_actions = xplobby::Actions::default();
+    let mut xp_prev_in_match = false;
+    let mut xp_report_frames: u32 = 0;
+    let mut xp_requeue_release = false;
     loop {
         if !exists("/tmp/cmaim_enabled") {
             aim_lock = None;
@@ -1070,6 +1080,12 @@ fn main() {
             // fields are not initialized yet; scanning all classes every frame
             // was the previous ~10 fps bottleneck.
             game.maybe_rescan(frame);
+        }
+        if xp_requeue_release {
+            if let Some(inp) = input.as_mut() {
+                unsafe { inp.key_event(0x0020, false) };
+            }
+            xp_requeue_release = false;
         }
         let cam = match game.camera() {
             Some(c) => c,
@@ -1151,6 +1167,83 @@ fn main() {
             read_aim_area()
         };
         apply_aim_height(&mut players, aim_area);
+
+        // XP Lobby unattended play: when /tmp/cmaim_xp_lobby exists, drive the
+        // aimbot by synthesizing real ADS/fire button presses (the same input
+        // the human would give) and tap the requeue key when the report is up.
+        let xp_enabled = exists(XP_LOBBY_PATH);
+        if xp_enabled {
+            // The after-action report follows the match: players were present
+            // on an earlier frame and are gone now.
+            let report_open = if players.is_empty() && xp_prev_in_match {
+                xp_report_frames += 1;
+                xp_report_frames <= 600
+            } else {
+                xp_report_frames = 0;
+                false
+            };
+            xp_prev_in_match = !players.is_empty();
+            let (ex, ey) = players
+                .iter()
+                .filter(|p| !p.is_local && p.hp > 0)
+                .map(|p| aim::angle_error(&cam, p.aim))
+                .min_by(|a, b| {
+                    (a.0 * a.0 + a.1 * a.1)
+                        .partial_cmp(&(b.0 * b.0 + b.1 * b.1))
+                        .unwrap()
+                })
+                .unwrap_or((f32::NAN, f32::NAN));
+            let view = xplobby::WorldView {
+                in_match: !players.is_empty(),
+                enemy_alive: players.iter().any(|p| !p.is_local && p.hp > 0),
+                aim_error_deg: (ex, ey),
+                local_alive,
+                report_open,
+            };
+            let acts = xp_autoplay.step(&view, Instant::now());
+            if acts.hold_ads {
+                if !xp_prev_actions.hold_ads {
+                    if let Some(inp) = input.as_mut() {
+                        unsafe { inp.button_event(3, true) };
+                    }
+                }
+            } else if xp_prev_actions.hold_ads {
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.button_event(3, false) };
+                }
+            }
+            if acts.hold_fire {
+                if !xp_prev_actions.hold_fire {
+                    if let Some(inp) = input.as_mut() {
+                        unsafe { inp.button_event(1, true) };
+                    }
+                }
+            } else if xp_prev_actions.hold_fire {
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.button_event(1, false) };
+                }
+            }
+            xp_prev_actions = acts;
+            if acts.tap_requeue {
+                // Tap Space then schedule its release on the next frame: the
+                // custom-match "Play" / report "Continue" buttons both accept
+                // keyboard submit and this avoids a zero-length press.
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.key_event(0x0020, true) };
+                }
+                xp_requeue_release = true;
+            }
+        } else if xp_prev_actions.hold_ads || xp_prev_actions.hold_fire {
+            if let Some(inp) = input.as_mut() {
+                unsafe {
+                    if xp_prev_actions.hold_ads {
+                        inp.button_event(3, false);
+                    }
+                    inp.button_event(1, false);
+                }
+            }
+            xp_prev_actions = xplobby::Actions::default();
+        }
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
         let silent = read_silent_flag(SILENT_FLAG_PATH);

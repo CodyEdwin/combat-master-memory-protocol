@@ -40,6 +40,25 @@ extern "C" {
         dy: c_int,
         delay: c_ulong,
     ) -> c_int;
+    fn XTestFakeButtonEvent(
+        dpy: *mut Display,
+        button: c_uint,
+        is_press: c_int,
+        delay: c_ulong,
+    ) -> c_int;
+    fn XTestFakeKeyEvent(
+        dpy: *mut Display,
+        keycode: c_uint,
+        is_press: c_int,
+        delay: c_ulong,
+    ) -> c_int;
+    fn XTestFakeMotionEvent(
+        dpy: *mut Display,
+        screen: c_int,
+        x: c_int,
+        y: c_int,
+        delay: c_ulong,
+    ) -> c_int;
 }
 
 /// Polled keyboard menu state (edge detection is done by the menu input tracker).
@@ -93,6 +112,29 @@ impl XInput {
             return;
         }
         XTestFakeRelativeMotionEvent(self.display, dx as c_int, dy as c_int, 0);
+        XFlush(self.display);
+    }
+
+    /// Synthesize a mouse button press (true) or release (false).
+    /// button 1 = left, 3 = right.
+    pub unsafe fn button_event(&mut self, button: c_uint, press: bool) {
+        if self.display.is_null() {
+            return;
+        }
+        XTestFakeButtonEvent(self.display, button, i32::from(press), 0);
+        XFlush(self.display);
+    }
+
+    /// Synthesize a key press (true) or release (false) for an X keysym.
+    pub unsafe fn key_event(&mut self, keysym: c_ulong, press: bool) {
+        if self.display.is_null() {
+            return;
+        }
+        let code = XKeysymToKeycode(self.display, keysym);
+        if code == 0 {
+            return;
+        }
+        XTestFakeKeyEvent(self.display, code, i32::from(press), 0);
         XFlush(self.display);
     }
 
