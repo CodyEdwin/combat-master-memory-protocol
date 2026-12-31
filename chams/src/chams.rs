@@ -167,6 +167,7 @@ pub struct Chams {
     renderers_array_handle: *mut c_void,
     old_renderers_array_handle: *mut c_void,
     actor_renderers: HashMap<usize, Vec<*mut c_void>>,
+    renderer_layers: HashMap<usize, i32>,
     player_sig: Vec<usize>,
     last_map_tick: u64,
     physics_linecast: *mut c_void,
@@ -346,6 +347,7 @@ impl Chams {
             renderers_array_handle: std::ptr::null_mut(),
             old_renderers_array_handle: std::ptr::null_mut(),
             actor_renderers: HashMap::new(),
+            renderer_layers: HashMap::new(),
             player_sig: Vec::new(),
             last_map_tick: 0,
             physics_linecast,
@@ -777,6 +779,7 @@ impl Chams {
             return;
         }
         let mut new_renderers = Vec::new();
+        let mut new_layers: HashMap<usize, i32> = HashMap::new();
         for i in 0..len as usize {
             let r = *((arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
             if r.is_null() || !is_alive(r) {
@@ -797,8 +800,10 @@ impl Chams {
             if !is_actor_layer(layer) {
                 continue;
             }
+            new_layers.insert(r as usize, layer);
             new_renderers.push(r);
         }
+        self.renderer_layers = new_layers;
         if !self.old_renderers_array_handle.is_null() {
             (self.api.gchandle_free)(self.old_renderers_array_handle);
         }
@@ -1036,6 +1041,84 @@ impl Chams {
         if std::fs::write(tmp, body).is_ok() {
             let _ = std::fs::rename(tmp, dst);
         }
+        if self.ticks % 10 == 0 {
+            self.publish_player_bounds();
+        }
+    }
+
+    /// Publish each player's actual rendered body vertical bounds (world Y
+    /// min/max) so the external aimbot can adapt to crouching/prone/jumping
+    /// characters instead of using a fixed standing aim height.
+    unsafe fn publish_player_bounds(&self) {
+        let players = self.read_players();
+        let mut body = String::new();
+        for p in players {
+            let Some(rs) = self.actor_renderers.get(&(p as usize)) else {
+                continue;
+            };
+            let mut ymin = f32::INFINITY;
+            let mut ymax = f32::NEG_INFINITY;
+            let mut count = 0u32;
+            let ppos = self.player_transform_position(p).unwrap_or([0.0; 3]);
+            for &r in rs {
+                if !is_alive(r) {
+                    continue;
+                }
+                let b = self.invoke0(self.bounds_getter, r);
+                if b.is_null() {
+                    continue;
+                }
+                let mut c = [0f32; 3];
+                let mut e = [0f32; 3];
+                std::ptr::copy_nonoverlapping(
+                    (b as *const u8).add(0x10),
+                    c.as_mut_ptr() as *mut u8,
+                    12,
+                );
+                std::ptr::copy_nonoverlapping(
+                    (b as *const u8).add(0x1c),
+                    e.as_mut_ptr() as *mut u8,
+                    12,
+                );
+                if !c.iter().all(|v| v.is_finite()) || !e.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                if !(0.005..3.0).contains(&e[1]) {
+                    continue;
+                }
+                // Ignore stray renderer bounds not near this player's root.
+                if (c[0] - ppos[0]).abs() > 2.0
+                    || (c[2] - ppos[2]).abs() > 2.5
+                    || (c[1] - ppos[1]).abs() > 3.2
+                {
+                    continue;
+                }
+                ymin = ymin.min(c[1] - e[1]);
+                ymax = ymax.max(c[1] + e[1]);
+                count += 1;
+            }
+            if count > 0 && (0.25..3.2).contains(&(ymax - ymin)) {
+                body.push_str(&format!(
+                    "bounds {:x} {:.4} {:.4}\n",
+                    p as usize, ymin, ymax
+                ));
+            }
+        }
+        if !body.is_empty() {
+            crate::log::log_once(
+                "bounds-nonempty",
+                &format!(
+                    "player bounds published: {} bytes, sample: {}",
+                    body.len(),
+                    body.lines().next().unwrap_or("")
+                ),
+            );
+        }
+        let tmp = "/tmp/cm_player_bounds.tmp";
+        let dst = "/tmp/cm_player_bounds.txt";
+        if std::fs::write(tmp, body).is_ok() {
+            let _ = std::fs::rename(tmp, dst);
+        }
     }
 
     /// Publish the live render camera pose for the external ESP/aimbot helper.
@@ -1213,6 +1296,7 @@ impl Chams {
             self.original_materials.clear();
             self.visibility_state.clear();
             self.actor_renderers.clear();
+            self.renderer_layers.clear();
             self.player_sig.clear();
             self.all_renderers.clear();
             if !self.renderers_array_handle.is_null() {

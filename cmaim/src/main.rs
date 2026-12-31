@@ -235,15 +235,77 @@ fn apply_actual_positions(players: &mut [PlayerTarget]) {
     }
 }
 
-/// Apply the live aim-point height (metres above the feet) to all targets.
-fn apply_aim_height(players: &mut [PlayerTarget], aim_height: f32) {
-    let h = if aim_height.is_finite() {
-        aim_height.clamp(0.2, 1.8)
+/// Parse chams `/tmp/cm_player_bounds.txt`: `bounds <hex root> <ymin> <ymax>`.
+fn parse_player_bounds(text: &str) -> PlayerPositionsBounds {
+    let mut out = PlayerPositionsBounds::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 || parts[0] != "bounds" {
+            continue;
+        }
+        let Ok(root) = u64::from_str_radix(parts[1], 16) else {
+            continue;
+        };
+        let (Ok(ymin), Ok(ymax)) = (parts[2].parse::<f32>(), parts[3].parse::<f32>()) else {
+            continue;
+        };
+        if ymin.is_finite() && ymax.is_finite() && ymax > ymin {
+            out.insert(root, (ymin, ymax));
+        }
+    }
+    out
+}
+
+type PlayerPositionsBounds = std::collections::HashMap<u64, (f32, f32)>;
+
+fn read_player_bounds_file() -> Option<PlayerPositionsBounds> {
+    let path = "/tmp/cm_player_bounds.txt";
+    let meta = fs::metadata(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    Some(parse_player_bounds(&text))
+}
+
+fn apply_player_bounds(players: &mut [PlayerTarget], bounds: Option<&PlayerPositionsBounds>) {
+    let Some(map) = bounds else {
+        return;
+    };
+    for p in players.iter_mut() {
+        p.bounds = map.get(&p.root).copied();
+    }
+}
+
+/// Reference standing body height used to convert the configured aim height
+/// into a body-height fraction; crouching/prone players then get a proportionally
+/// lower aim point that still lands on their torso/head.
+const STANDING_BODY_HEIGHT: f32 = 2.40;
+
+fn adaptive_aim_y(feet_y: f32, configured_h: f32, bounds: Option<(f32, f32)>) -> f32 {
+    let h = if configured_h.is_finite() {
+        configured_h.clamp(0.2, 1.8)
     } else {
         CHEST_HEIGHT
     };
+    if let Some((ymin, ymax)) = bounds {
+        let span = ymax - ymin;
+        if span.is_finite() && (0.25..=3.0).contains(&span) {
+            let frac = (h / STANDING_BODY_HEIGHT).clamp(0.08, 0.92);
+            return ymin + frac * span;
+        }
+    }
+    feet_y + h
+}
+
+/// Apply the live aim-point height (metres above the feet) to all targets.
+/// When chams publishes rendered body bounds, scale by actual body height so
+/// crouching/prone/jumping enemies are still hit (e.g. chest 1.0 m becomes
+/// ~0.67 m on a 1.2 m tall crouched model).
+fn apply_aim_height(players: &mut [PlayerTarget], aim_height: f32) {
     for p in players.iter_mut() {
-        p.aim = Vec3::new(p.feet.x, p.feet.y + h, p.feet.z);
+        let y = adaptive_aim_y(p.feet.y, aim_height, p.bounds);
+        p.aim = Vec3::new(p.feet.x, y, p.feet.z);
     }
 }
 
@@ -467,6 +529,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             head: Vec3::new(pos[0], pos[1], pos[2]),
             feet: Vec3::new(pos[0], feet_y, pos[2]),
             aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
+            bounds: None,
             ads,
             want_ads,
             want_canted_ads,
@@ -488,6 +551,8 @@ struct PlayerTarget {
     feet: Vec3,
     /// Aim point: centre of the chest (feet + CHEST_HEIGHT).
     aim: Vec3,
+    /// Actual rendered body vertical bounds (world Y min/max) from chams.
+    bounds: Option<(f32, f32)>,
     /// Local camera ADS 0..1 (only meaningful on the local player).
     ads: f32,
     /// PlayerArming.IsWantAdsInput: normal ADS trigger/key held.
@@ -985,6 +1050,8 @@ fn main() {
         }
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
+        let bounds = read_player_bounds_file();
+        apply_player_bounds(&mut players, bounds.as_ref());
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame
@@ -1300,5 +1367,31 @@ mod tests {
         assert!((local.x - 1.5).abs() < 1e-3 && (local.z - 3.25).abs() < 1e-3);
         let enemy = map.get(&0x7f8d8f002d20).expect("enemy line");
         assert!((enemy.y - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn adaptive_aim_height_scales_with_crouch_bounds() {
+        // Measured standing rendered bounds are ~2.4 m tall: chest 1.0 m
+        // stays at 1.0 m above the body bottom.
+        let standing = adaptive_aim_y(0.0, 1.0, Some((0.0, 2.4)));
+        assert!((standing - 1.0).abs() < 1e-3);
+        // Crouched rendered bounds ~1.7 m tall: same chest fraction lands
+        // at ~0.71 m, inside the crouched torso instead of over the head.
+        let crouched = adaptive_aim_y(0.0, 1.0, Some((0.0, 1.7)));
+        assert!((crouched - 0.7083).abs() < 1e-3);
+        // Head aim on crouched body moves down proportionally.
+        let head = adaptive_aim_y(0.0, 1.5, Some((0.0, 1.7)));
+        assert!((head - 1.0625).abs() < 0.01);
+        // Legacy path without bounds uses feet + configured height.
+        assert!((adaptive_aim_y(0.1, 1.0, None) - 1.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_player_bounds_and_skips_bad_lines() {
+        let text = "bounds 7f8da57312a0 0.1000 1.8500\nbounds zz 0 1\nbounds 7f8d8f002d20 1.0 0.5\nbounds 7f8d8f002d30 0.2 1.4\n";
+        let map = parse_player_bounds(text);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&0x7f8da57312a0), Some(&(0.1, 1.85)));
+        assert_eq!(map.get(&0x7f8d8f002d30), Some(&(0.2, 1.4)));
     }
 }

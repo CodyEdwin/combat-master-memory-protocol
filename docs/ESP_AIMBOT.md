@@ -121,6 +121,21 @@ bottom-left HUD box. Live-validated on PID 66425: idle match screenshot showed
 orange `NEXT ANG 2.2 DIST 13.4M` reticle/label on the nearest enemy and yellow
 aim-point crosshairs on the rest.
 
+### Crouch-aware adaptive aim height
+
+`chams` now publishes each player's real rendered body vertical bounds to
+`/tmp/cm_player_bounds.txt` (`bounds <hex root> <ymin> <ymax>`) every ~10
+Update ticks, aggregated from the mapped body renderers' world-space
+`Renderer.bounds` near each player (stray/far bounds filtered out). `cmaim`
+applies the configured aim height as a fraction of the measured 2.4 m standing
+rendered span and places the aim point inside those live bounds: e.g. chest
+`1.00 m` lands at ~1.0 m on a 2.4 m standing rendered body and ~0.71 m on a
+1.7 m crouched body; head `1.50 m` follows the head down. If bounds are
+unavailable it falls back to the old `feet + aim_height` formula. This fixes
+shooting over crouched/prone/sliding enemies (and also adapts to airborne
+bodies). Live bounds verified on PID 75403 (`bounds 7f0aceff0d20 -0.0313
+2.3493` for a standing player).
+
 ### In-menu setting writes
 
 The in-game menu runs inside the root-launched `cmaim` process while the GUI
