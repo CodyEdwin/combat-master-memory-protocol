@@ -128,24 +128,26 @@ aim-point crosshairs on the rest.
 Update ticks, aggregated from mapped body renderers on Player/PlayerRagdoll
 layers (14/15), world-space `Renderer.bounds`, stray/far bounds filtered out.
 The numeric aim-height control was replaced by anatomical presets stored in
-`/tmp/cmaim_aim_preset`:
+`/tmp/cmaim_aim_preset`. Aim points are anchored to the **actual PlayerRoot
+transform position** (the player's live feet location from
+`/tmp/cm_players_state.txt`), with anatomical heights above feet:
 
-| preset | fraction of live body bounds |
+| preset | standing height above feet |
 |---|---|
-| `head` | 0.90 |
-| `neck` | 0.82 |
-| `chest` | 0.68 |
-| `stomach` | 0.52 |
-| `legs` | 0.28 |
+| `head` | 1.50 m |
+| `neck` | 1.32 m |
+| `chest` | 1.00 m |
+| `stomach` | 0.75 m |
+| `legs` | 0.40 m |
 
-`cmaim` computes the aim point as `ymin + fraction * (ymax - ymin)` from those
-live bounds every frame, so crisp crouch/prone/slide/jump poses move the aim
-point with the actual body instead of shooting over the head. Menu:
-**AIMBOT → AIM AREA** cycles the five presets (also GUI preset buttons and
-`cmaim-settings --set aim-area chest`). If bounds are unavailable it falls back
-to fixed standing heights per area (head 1.65, neck 1.48, chest 1.15, stomach
-0.90, legs 0.50 m). Bounds live-verified on PID 79164 (`bounds ... -0.0650
-2.2877`).
+Crouch/prone adaptation multiplies that height by
+`clamp(live_bounds_span / 2.40, 0.45, 1.15)` using the rendered body bounds
+span only as a posture scale — **not** as the aim origin — so standing chest
+lands at PlayerRoot + 1.00 m (≈1.11 m world) and standing head at +1.50 m
+(≈1.61 m), while a 1.68 m crouched span scales chest down to ≈0.81 m world.
+Menu: **AIMBOT → AIM AREA** cycles the five presets (also GUI preset buttons
+and `cmaim-settings --set aim-area chest`). Bounds live-verified on PID 79164
+(`bounds ... -0.0650 2.2877`).
 
 ### CHAMS wireframe mode
 

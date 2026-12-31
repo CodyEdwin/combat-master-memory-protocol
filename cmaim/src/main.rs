@@ -298,25 +298,14 @@ impl AimArea {
         }
     }
 
-    /// Fraction of the live rendered body bounds (bottom..top) for each area.
-    fn body_fraction(self) -> f32 {
+    /// Anatomical height above the player's actual PlayerRoot feet position.
+    fn height_above_feet(self) -> f32 {
         match self {
-            Self::Head => 0.90,
-            Self::Neck => 0.82,
-            Self::Chest => 0.68,
-            Self::Stomach => 0.52,
-            Self::Legs => 0.28,
-        }
-    }
-
-    /// Fallback height above feet when body bounds are unavailable.
-    fn fallback_height(self) -> f32 {
-        match self {
-            Self::Head => 1.65,
-            Self::Neck => 1.48,
-            Self::Chest => 1.15,
-            Self::Stomach => 0.90,
-            Self::Legs => 0.50,
+            Self::Head => 1.50,
+            Self::Neck => 1.32,
+            Self::Chest => 1.00,
+            Self::Stomach => 0.75,
+            Self::Legs => 0.40,
         }
     }
 }
@@ -327,14 +316,19 @@ fn read_aim_area() -> AimArea {
         .unwrap_or(AimArea::Chest)
 }
 
+/// Standing rendered-bounds span measured live (~2.35-2.45 m for this model).
+/// We scale the anatomical height above the *actual* PlayerRoot feet position by
+/// live_bounds_span / STANDING_SPAN so crouching lowers the aim point while a
+/// standing player's head/chest stay at their real body locations.
+const STANDING_BOUNDS_SPAN: f32 = 2.40;
+
 fn adaptive_aim_y(feet_y: f32, area: AimArea, bounds: Option<(f32, f32)>) -> f32 {
-    if let Some((ymin, ymax)) = bounds {
-        let span = ymax - ymin;
-        if span.is_finite() && (0.25..=3.0).contains(&span) {
-            return ymin + area.body_fraction() * span;
-        }
-    }
-    feet_y + area.fallback_height()
+    let scale = bounds
+        .map(|(ymin, ymax)| (ymax - ymin) / STANDING_BOUNDS_SPAN)
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.45, 1.15))
+        .unwrap_or(1.0);
+    feet_y + area.height_above_feet() * scale
 }
 
 /// Apply the selected anatomical aim area (head/neck/chest/stomach/legs) to
@@ -1406,20 +1400,19 @@ mod tests {
     }
 
     #[test]
-    fn aim_area_presets_follow_live_body_bounds() {
-        // Standing rendered bounds 0..2.4: head/neck/chest/stomach/legs land
-        // in their anatomical zones.
-        assert!((adaptive_aim_y(0.0, AimArea::Head, Some((0.0, 2.4))) - 2.16).abs() < 1e-3);
-        assert!((adaptive_aim_y(0.0, AimArea::Neck, Some((0.0, 2.4))) - 1.968).abs() < 1e-3);
-        assert!((adaptive_aim_y(0.0, AimArea::Chest, Some((0.0, 2.4))) - 1.632).abs() < 1e-3);
-        assert!((adaptive_aim_y(0.0, AimArea::Stomach, Some((0.0, 2.4))) - 1.248).abs() < 1e-3);
-        assert!((adaptive_aim_y(0.0, AimArea::Legs, Some((0.0, 2.4))) - 0.672).abs() < 1e-3);
-        // Crouched body bounds 0..1.6: chest moves down to 1.088 m.
-        let crouch_chest = adaptive_aim_y(0.0, AimArea::Chest, Some((0.0, 1.6)));
-        assert!((crouch_chest - 1.088).abs() < 1e-3);
-        // Fallback without bounds uses fixed standing area heights.
-        assert!((adaptive_aim_y(0.1, AimArea::Head, None) - 1.75).abs() < 1e-4);
-        assert!((adaptive_aim_y(0.1, AimArea::Chest, None) - 1.25).abs() < 1e-4);
+    fn aim_area_presets_use_player_root_with_crouch_scaling() {
+        // Standing bounds span 2.40 => scale 1.0; heights are above PlayerRoot.
+        let feet = 0.11;
+        assert!((adaptive_aim_y(feet, AimArea::Head, Some((0.0, 2.4))) - 1.61).abs() < 1e-3);
+        assert!((adaptive_aim_y(feet, AimArea::Neck, Some((0.0, 2.4))) - 1.43).abs() < 1e-3);
+        assert!((adaptive_aim_y(feet, AimArea::Chest, Some((0.0, 2.4))) - 1.11).abs() < 1e-3);
+        assert!((adaptive_aim_y(feet, AimArea::Stomach, Some((0.0, 2.4))) - 0.86).abs() < 1e-3);
+        assert!((adaptive_aim_y(feet, AimArea::Legs, Some((0.0, 2.4))) - 0.51).abs() < 1e-3);
+        // Crouched bounds span 1.68 => scale 0.7; chest drops to 0.81 m world.
+        let crouch = adaptive_aim_y(feet, AimArea::Chest, Some((0.0, 1.68)));
+        assert!((crouch - 0.81).abs() < 1e-3);
+        // Missing bounds uses scale 1.0 (standing height above PlayerRoot).
+        assert!((adaptive_aim_y(feet, AimArea::Head, None) - 1.61).abs() < 1e-4);
         assert_eq!(AimArea::parse("neck"), AimArea::Neck);
         assert_eq!(AimArea::parse("stomach"), AimArea::Stomach);
         assert_eq!(AimArea::parse("legs"), AimArea::Legs);
