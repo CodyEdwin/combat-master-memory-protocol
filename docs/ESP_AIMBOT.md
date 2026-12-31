@@ -7,11 +7,13 @@ chams/src/chams.rs        in-process helper: CHAMS colouring + live camera/playe
 chams/src/hook.rs         Update trampoline + inline GetRandomSpreadDirection silent-aim hook
 overlay/src/lib.rs        pure-Rust X11 ARGB visual + XRender click-through overlay
 overlay/src/projection.rs world→screen pinhole projection
+overlay/src/font.rs       5x7 bitmap font for cached in-game menu text
 cmaim/src/main.rs         memory readers, ESP loop, selftest, state file consumers
+cmaim/src/menu.rs         in-game mod menu model + cached XRender panel renderer
+cmaim/src/gamepad.rs      Xbox evdev triggers/buttons/hat reader (menu + ADS/fire)
 cmaim/src/aim.rs          pure aim math: ADS gate, closest-to-crosshair selection, mouse delta
 cmaim/src/radar.rs        pure 2D radar math: camera-relative rotation, range clamp, rim projection
-cmaim/src/gamepad.rs      Xbox evdev left-trigger (ADS) reader with reconnect recovery
-cmaim/src/x11.rs          X11/XTest relative mouse motion
+cmaim/src/x11.rs          X11/XTest relative mouse motion + keyboard menu polling
 cmaim/src/bin/cmaim-settings.rs  GTK4 settings + launcher GUI, TUI and CLI
 ```
 
@@ -61,6 +63,36 @@ window has an empty XShape input region so it stays click-through.
 - **CHAMS Colors**: color pickers for in-sight (visible, default `#00FF00`) and
   behind-walls (occluded, default `#FF1414`) colors, applied live.
 - Changes write the `/tmp` control files below immediately; no restart needed.
+
+## In-game mod menu
+
+`cmaim` draws a BLACK OPS-style in-game menu directly on the transparent
+overlay (no external window, no game input grab):
+
+- **Open/close:** while aiming down sights (left trigger / `IsWantAdsInput` /
+  `IsWantCantedAdsInput` / ADS percent), press **R3** (right-stick click, the
+  weapon-bash button). Keyboard fallback: **F8** / **Insert** toggles it anytime.
+  It can also be closed with **B** / **Esc** from the main page.
+- **Controls:** Xbox D-pad or arrow keys move, **A** / **Enter** selects
+  (enters a category or toggles), **B** / **Esc** goes back, left/right
+  adjusts numbers or cycles colors. On this Xbox controller the D-pad is
+  reported as `ABS_HAT0X`/`ABS_HAT0Y` evdev axes; buttons are read with
+  `EVIOCGKEY` and axes with `EVIOCGABS` (same reconnect-safe fd handling as
+  the trigger reader).
+- **Pages:** `MAIN MENU` → `AIMBOT` (aim height, FOV, smoothing, sensitivity,
+  ADS threshold, silent aim, ADS mode Regular/Canted), `CHAMS COLORS` (in-sight
+  and occluded color palette cycles), `SYSTEM` (aimbot enabled, reset defaults,
+  close menu). Every change is written live to the same `/tmp` control files
+  used by the GUI/CLI, so both menus stay in sync on next reload.
+- **Rendering:** the panel is drawn into a cached offscreen 32-bit ARGB
+  XRender pixmap/surface (custom 5x7 bitmap font) and composited onto the
+  overlay with one `XRenderComposite` call per frame; the aimbot/silent target
+  is paused while the menu is open.
+- Live validation (PID 25366): F8 opened the panel over the live match showing
+  `MAIN MENU` with `AIMBOT / CHAMS COLORS / SYSTEM`; screenshot verified text,
+  highlight, border and translucent panel; closing returned to gameplay with
+  ESP/radar intact. Unit tests cover navigation/enter/back, value clamping and
+  color cycling.
 
 ## Silent aim
 

@@ -28,6 +28,8 @@ extern "C" {
         mask_return: *mut c_uint,
     ) -> c_int;
     fn XFlush(dpy: *mut Display) -> c_int;
+    fn XQueryKeymap(dpy: *mut Display, keys_return: *mut c_char) -> c_int;
+    fn XKeysymToKeycode(dpy: *mut Display, keysym: c_ulong) -> c_uint;
 }
 
 #[link(name = "Xtst")]
@@ -39,6 +41,29 @@ extern "C" {
         delay: c_ulong,
     ) -> c_int;
 }
+
+/// Polled keyboard menu state (edge detection is done by the menu input tracker).
+#[derive(Clone, Copy, Default)]
+pub struct MenuKeys {
+    pub toggle: bool,
+    pub up: bool,
+    pub down: bool,
+    pub left: bool,
+    pub right: bool,
+    pub select: bool,
+    pub back: bool,
+}
+
+const XK_F8: c_ulong = 0xFFC5;
+const XK_INSERT: c_ulong = 0xFF63;
+const XK_UP: c_ulong = 0xFF52;
+const XK_DOWN: c_ulong = 0xFF54;
+const XK_LEFT: c_ulong = 0xFF51;
+const XK_RIGHT: c_ulong = 0xFF53;
+const XK_RETURN: c_ulong = 0xFF0D;
+const XK_SPACE: c_ulong = 0x0020;
+const XK_BACKSPACE: c_ulong = 0xFF08;
+const XK_ESCAPE: c_ulong = 0xFF1B;
 
 /// X11 Button1Mask (left mouse button).
 const BUTTON1_MASK: c_uint = 1 << 8;
@@ -105,6 +130,33 @@ impl XInput {
     /// True when the left mouse button (Button1, fire) is physically held.
     pub unsafe fn left_button_down(&mut self) -> Option<bool> {
         self.button_down(BUTTON1_MASK)
+    }
+
+    /// Poll the current keyboard state for in-game menu controls.
+    pub unsafe fn menu_keys(&mut self) -> MenuKeys {
+        if self.display.is_null() {
+            return MenuKeys::default();
+        }
+        let mut map = [0 as c_char; 32];
+        if XQueryKeymap(self.display, map.as_mut_ptr()) == 0 {
+            return MenuKeys::default();
+        }
+        let down = |keysym: c_ulong| -> bool {
+            let kc = XKeysymToKeycode(self.display, keysym) as usize;
+            if kc == 0 || kc >= 256 {
+                return false;
+            }
+            (map[kc / 8] as u8 & (1 << (kc % 8))) != 0
+        };
+        MenuKeys {
+            toggle: down(XK_F8) || down(XK_INSERT),
+            up: down(XK_UP),
+            down: down(XK_DOWN),
+            left: down(XK_LEFT),
+            right: down(XK_RIGHT),
+            select: down(XK_RETURN) || down(XK_SPACE),
+            back: down(XK_ESCAPE) || down(XK_BACKSPACE),
+        }
     }
 }
 

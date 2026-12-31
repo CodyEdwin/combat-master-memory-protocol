@@ -21,6 +21,7 @@
 
 mod aim;
 mod gamepad;
+mod menu;
 mod radar;
 mod x11;
 
@@ -100,6 +101,24 @@ fn parse_args() -> Opts {
         i += 1;
     }
     o
+}
+
+#[derive(Default)]
+struct MenuInputState {
+    prev_toggle: bool,
+    prev_up: bool,
+    prev_down: bool,
+    prev_left: bool,
+    prev_right: bool,
+    prev_select: bool,
+    prev_back: bool,
+}
+
+/// Convert held states into one-shot press edges.
+fn edge(now: bool, prev: &mut bool) -> bool {
+    let pressed = now && !*prev;
+    *prev = now;
+    pressed
 }
 
 type PlayerPositions = std::collections::HashMap<u64, Vec3>;
@@ -711,6 +730,13 @@ fn main() {
         eprintln!("cmaim: XTest input unavailable; aimbot disabled");
     }
     let mut gamepad = gamepad::Gamepad::open();
+    let mut menu = menu::Menu::new();
+    let menu_surface = unsafe { overlay.create_surface(menu::MENU_W, menu::MENU_H) };
+    if menu_surface.is_none() {
+        eprintln!("cmaim: menu surface unavailable (fallback visual)");
+    }
+    let mut menu_cache_key = String::new();
+    let mut menu_input = MenuInputState::default();
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
     loop {
@@ -754,14 +780,7 @@ fn main() {
             .map(|p| p.hp > 0)
             .unwrap_or(false);
         let cam_valid = cam.pos.x.abs() > 0.05 || cam.pos.z.abs() > 0.05;
-        unsafe {
-            overlay.clear();
-            if local_alive && cam_valid {
-                draw_esp(&mut overlay, &cam, &players);
-                draw_radar(&mut overlay, &cam, &players);
-            }
-            overlay.flush();
-        }
+        let pad_buttons = gamepad.menu_buttons();
         let pad_trigger = gamepad.left_trigger_down().unwrap_or(false);
         let pad_fire = gamepad.right_trigger_down().unwrap_or(false);
         let mouse_trigger = input
@@ -772,15 +791,76 @@ fn main() {
             .as_mut()
             .and_then(|i| unsafe { i.left_button_down() })
             .unwrap_or(false);
-        let want_fire = players
-            .iter()
-            .find(|p| p.is_local)
-            .map(|p| p.want_fire)
-            .unwrap_or(false);
+        let keys = input
+            .as_mut()
+            .map(|i| unsafe { i.menu_keys() })
+            .unwrap_or_default();
+        let local = players.iter().find(|p| p.is_local);
+        let ads_held = pad_trigger
+            || mouse_trigger
+            || pad_buttons.ads_trigger
+            || local
+                .map(|p| p.want_ads || p.want_canted_ads || p.ads > 0.05)
+                .unwrap_or(false);
+        let toggle_signal =
+            (ads_held && pad_buttons.right_stick_click) || keys.toggle;
+        if edge(toggle_signal, &mut menu_input.prev_toggle) {
+            menu.handle(menu::Action::Toggle);
+        }
+        if menu.open {
+            let up = pad_buttons.up || keys.up;
+            let down = pad_buttons.down || keys.down;
+            let left = pad_buttons.left || keys.left;
+            let right = pad_buttons.right || keys.right;
+            let select = pad_buttons.select || keys.select;
+            let back = pad_buttons.back || keys.back;
+            if edge(up, &mut menu_input.prev_up) {
+                menu.handle(menu::Action::Up);
+            }
+            if edge(down, &mut menu_input.prev_down) {
+                menu.handle(menu::Action::Down);
+            }
+            if edge(left, &mut menu_input.prev_left) {
+                menu.handle(menu::Action::Left);
+            }
+            if edge(right, &mut menu_input.prev_right) {
+                menu.handle(menu::Action::Right);
+            }
+            if edge(select, &mut menu_input.prev_select) {
+                menu.handle(menu::Action::Select);
+            }
+            if edge(back, &mut menu_input.prev_back) {
+                menu.handle(menu::Action::Back);
+            }
+        }
+        unsafe {
+            overlay.clear();
+            if local_alive && cam_valid {
+                draw_esp(&mut overlay, &cam, &players);
+                draw_radar(&mut overlay, &cam, &players);
+            }
+            if menu.open {
+                if let Some(surf) = menu_surface.as_ref() {
+                    let key = menu.cache_key();
+                    if key != menu_cache_key {
+                        menu::render_surface(&overlay, surf, &menu);
+                        menu_cache_key = key;
+                    }
+                    let mx = ((overlay.width - menu::MENU_W) / 2).max(0);
+                    let my = ((overlay.height - menu::MENU_H) / 2).max(0);
+                    overlay.composite_surface(surf, mx, my);
+                }
+            }
+            overlay.flush();
+        }
+        let want_fire = local.map(|p| p.want_fire).unwrap_or(false);
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
         let silent = read_silent_flag(SILENT_FLAG_PATH);
-        let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
+        let aim_enabled = local_alive
+            && cam_valid
+            && !menu.open
+            && !exists("/tmp/cmaim_aim_off");
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
         if aim_enabled && (input.is_some() || silent) {
             aim_dbg = aim_step(
