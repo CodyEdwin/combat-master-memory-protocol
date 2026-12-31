@@ -324,13 +324,24 @@ impl Chams {
         let array_create_instance = if array_cls.is_null() {
             std::ptr::null_mut()
         } else {
-            api.method(array_cls, "CreateInstance", 2)
+            let with_int = api.method_with_param_kind(array_cls, "CreateInstance", 2, 1, TYPE_KIND_I4);
+            if with_int.is_null() {
+                api.method(array_cls, "CreateInstance", 2)
+            } else {
+                with_int
+            }
         };
         let int32_type = if int32_cls.is_null() {
             std::ptr::null_mut()
         } else {
             (api.type_get_object)((api.class_get_type)(int32_cls))
         };
+        crate::log::log_once(
+            "array-create-resolution",
+            &format!(
+                "array resolve: Array={array_cls:p} Int32={int32_cls:p} CreateInstance={array_create_instance:p} int32_type={int32_type:p}"
+            ),
+        );
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
         let get_shared_materials = api.method(renderer_cls, "get_sharedMaterials", 0);
         let set_shared_materials = api.method(renderer_cls, "set_sharedMaterials", 1);
