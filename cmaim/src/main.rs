@@ -36,9 +36,11 @@ use cmread::procfs::discover_pid;
 const OFF_PLAYER_CAMERA_CONTROLLER: u64 = 0x48;
 const OFF_PLAYER_ARMING: u64 = 0xa8;
 const OFF_PLAYER_HEALTH: u64 = 0xb8;
+const OFF_PLAYER_AUTOFIRE: u64 = 0xe0;
 const OFF_PLAYER_POS: u64 = 0x110;
 const OFF_ARMING_WANT_ADS: u64 = 0x580;
 const OFF_ARMING_WANT_CANTED_ADS: u64 = 0x581;
+const OFF_AUTOFIRE_WANT_FIRE: u64 = 0x64;
 const OFF_HEALTH_LAST_KNOWN: u64 = 0xd0;
 const OFF_CAMERA_TARGET_ROT: u64 = 0x1fc;
 const OFF_CAMERA_FOV: u64 = 0x248;
@@ -50,6 +52,10 @@ const COL_ENEMY: u32 = 0xFF4040;
 const COL_TEAM: u32 = 0x40A0FF;
 const COL_HEALTH: u32 = 0x40FF40;
 const COL_HEAD: u32 = 0xFFFF40;
+
+const SILENT_FLAG_PATH: &str = "/tmp/cmaim_silent";
+const SILENT_TARGET_PATH: &str = "/tmp/cm_silent_target.txt";
+const SILENT_TARGET_TMP: &str = "/tmp/cm_silent_target.tmp";
 
 const RADAR_X: i32 = 20;
 const RADAR_Y: i32 = 20;
@@ -209,6 +215,32 @@ fn read_camera_state_file() -> Option<(Vec3, f32, f32, f32)> {
     parse_camera_state(&text)
 }
 
+fn read_toggle(path: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            !(t == "0" || t == "false" || t == "off" || t == "no")
+        }
+        Err(_) => false,
+    }
+}
+
+fn write_silent_target(cam: &Camera, target: Vec3) {
+    let rel = target.minus(cam.pos);
+    let len = rel.length();
+    if !len.is_finite() || len < 1e-4 {
+        return;
+    }
+    let body = format!("{:.6} {:.6} {:.6}\n", rel.x / len, rel.y / len, rel.z / len);
+    if fs::write(SILENT_TARGET_TMP, body).is_ok() {
+        let _ = fs::rename(SILENT_TARGET_TMP, SILENT_TARGET_PATH);
+    }
+}
+
+fn clear_silent_target() {
+    let _ = fs::remove_file(SILENT_TARGET_PATH);
+}
+
 fn read_f32(path: &str, default: f32) -> f32 {
     fs::read_to_string(path)
         .ok()
@@ -298,7 +330,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
         } else {
             0
         };
-        let (ads, want_ads, want_canted_ads) = if is_local {
+        let (ads, want_ads, want_canted_ads, want_fire) = if is_local {
             let cam_ptr = mem
                 .read_u64(root + OFF_PLAYER_CAMERA_CONTROLLER)
                 .unwrap_or(0);
@@ -316,13 +348,20 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
                         .map(|b| b.first().copied().unwrap_or(0) != 0)
                         .unwrap_or(false)
             };
+            let autofire = mem.read_u64(root + OFF_PLAYER_AUTOFIRE).unwrap_or(0);
+            let want_fire = autofire != 0
+                && mem
+                    .read_f32(autofire + OFF_AUTOFIRE_WANT_FIRE)
+                    .map(|v| v > 0.1)
+                    .unwrap_or(false);
             (
                 ads,
                 read_bool(OFF_ARMING_WANT_ADS),
                 read_bool(OFF_ARMING_WANT_CANTED_ADS),
+                want_fire,
             )
         } else {
-            (0.0, false, false)
+            (0.0, false, false, false)
         };
         let feet_y = pos[1] - EYE_HEIGHT;
         out.push(PlayerTarget {
@@ -336,6 +375,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             ads,
             want_ads,
             want_canted_ads,
+            want_fire,
         });
     }
     out
@@ -359,6 +399,8 @@ struct PlayerTarget {
     want_ads: bool,
     /// PlayerArming.IsWantCantedAdsInput: canted ADS input held.
     want_canted_ads: bool,
+    /// PlayerAutoFire._isWantFire: trigger/fire currently held.
+    want_fire: bool,
 }
 
 struct LiveGame {
@@ -543,14 +585,18 @@ fn aim_step(
     input: &mut Option<x11::XInput>,
     locked: &mut Option<u64>,
     trigger_held: bool,
+    fire_held: bool,
+    silent: bool,
 ) -> Option<(u64, i32, i32)> {
     let local = targets.iter().find(|t| t.is_local);
     let local_ads = local.map(|t| t.ads).unwrap_or(0.0);
     let want_ads = local.map(|t| t.want_ads).unwrap_or(false);
     let canted = local.map(|t| t.want_canted_ads).unwrap_or(false);
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
-    if !aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted) {
+    let ads_engaged = aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted);
+    if !(ads_engaged || (silent && fire_held)) {
         *locked = None;
+        clear_silent_target();
         return None;
     }
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
@@ -569,9 +615,15 @@ fn aim_step(
         aim::select_target_locked(cam, &candidates, fov, *locked, aim::SWITCH_MARGIN_DEG)
     else {
         *locked = None;
+        clear_silent_target();
         return None;
     };
     *locked = Some(candidates[idx].id);
+    if silent {
+        write_silent_target(cam, targets[idx].aim);
+        return Some((targets[idx].root, 0, 0));
+    }
+    clear_silent_target();
     let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
     if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
@@ -699,25 +751,44 @@ fn main() {
             overlay.flush();
         }
         let pad_trigger = gamepad.left_trigger_down().unwrap_or(false);
+        let pad_fire = gamepad.right_trigger_down().unwrap_or(false);
         let mouse_trigger = input
             .as_mut()
             .and_then(|i| unsafe { i.right_button_down() })
             .unwrap_or(false);
+        let mouse_fire = input
+            .as_mut()
+            .and_then(|i| unsafe { i.left_button_down() })
+            .unwrap_or(false);
+        let want_fire = players
+            .iter()
+            .find(|p| p.is_local)
+            .map(|p| p.want_fire)
+            .unwrap_or(false);
         let trigger_held = pad_trigger || mouse_trigger;
+        let fire_held = pad_fire || mouse_fire || want_fire;
+        let silent = read_toggle(SILENT_FLAG_PATH);
         let aim_enabled = local_alive && cam_valid && !exists("/tmp/cmaim_aim_off");
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
-        if aim_enabled {
-            if input.is_some() {
-                aim_dbg = aim_step(&cam, &players, &mut input, &mut aim_lock, trigger_held);
-            }
+        if aim_enabled && (input.is_some() || silent) {
+            aim_dbg = aim_step(
+                &cam,
+                &players,
+                &mut input,
+                &mut aim_lock,
+                trigger_held,
+                fire_held,
+                silent,
+            );
         } else {
             aim_lock = None;
+            clear_silent_target();
         }
         let debug_state = exists("/tmp/cmaim_state_on");
         if debug_state && frame % 3 == 0 {
             let local = players.iter().find(|p| p.is_local);
             let mut state = format!(
-                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} want_ads={} canted={} pad={} mouse={} players={} aim={:?} lock={:?}\n",
+                "frame={} cam=({:.3},{:.3},{:.3}) yaw={:.2} pitch={:.2} fov={:.2} local_ads={:.3} want_ads={} canted={} pad={} mouse={} fire={} players={} aim={:?} lock={:?}\n",
                 frame,
                 cam.pos.x,
                 cam.pos.y,
@@ -730,6 +801,7 @@ fn main() {
                 local.map(|p| p.want_canted_ads).unwrap_or(false),
                 pad_trigger,
                 mouse_trigger,
+                fire_held,
                 players.len(),
                 aim_dbg,
                 aim_lock

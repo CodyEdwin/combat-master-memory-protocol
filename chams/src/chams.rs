@@ -133,6 +133,7 @@ pub struct Chams {
     api: Api,
     player_root: *mut c_void,
     update_method: *mut c_void,
+    silent_aim_method: *mut c_void,
     renderer_type: *mut c_void,
     /// Strong GC handle rooting `renderer_type` for the helper's lifetime.
     _renderer_type_handle: *mut c_void,
@@ -236,6 +237,17 @@ impl Chams {
         if update_method.is_null() {
             update_method = api.method(player_root, "Update", 0);
         }
+        let player_arming = api.find_class(
+            images,
+            battle,
+            "CombatMaster.Battle.Gameplay.Player",
+            "PlayerArming",
+        );
+        let silent_aim_method = if player_arming.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(player_arming, "GetRandomSpreadDirection", 6)
+        };
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
         let get_shared_materials = api.method(renderer_cls, "get_sharedMaterials", 0);
         let set_shared_materials = api.method(renderer_cls, "set_sharedMaterials", 1);
@@ -281,7 +293,7 @@ impl Chams {
             "resolved: PlayerRoot={player_root:p} Renderer={renderer_cls:p} Material={material_cls:p} Shader={shader_cls:p} Resources={resources_cls:p} Physics={physics_cls:p} GameClient={game_client:p}"
         ));
         log_line(&format!(
-            "methods: Update={update_method:p} set_sharedMaterial={set_shared_material:p} set_sharedMaterials={set_shared_materials:p} FindObjectsOfTypeAll={resources_find_all:p} get_position={transform_get_position:p} Linecast={physics_linecast:p}"
+            "methods: Update={update_method:p} GetRandomSpreadDirection={silent_aim_method:p} set_sharedMaterial={set_shared_material:p} set_sharedMaterials={set_shared_materials:p} FindObjectsOfTypeAll={resources_find_all:p} get_position={transform_get_position:p} Linecast={physics_linecast:p}"
         ));
         log_line(&format!(
             "renderer System.Type={renderer_type:p} ({})",
@@ -291,6 +303,7 @@ impl Chams {
             api,
             player_root,
             update_method,
+            silent_aim_method,
             renderer_type,
             _renderer_type_handle: renderer_type_handle,
             set_shared_material,
@@ -341,6 +354,10 @@ impl Chams {
 
     pub fn update_method(&self) -> *mut c_void {
         self.update_method
+    }
+
+    pub fn silent_aim_method(&self) -> *mut c_void {
+        self.silent_aim_method
     }
 
     /// Main-thread frame entry point. Returns quickly; real work runs periodically.
@@ -1273,7 +1290,16 @@ pub fn on_frame() {
     }
 }
 
-/// Used by the hook installer to fetch the Update `MethodInfo*`.
+/// Used by the hook installer to fetch the GetRandomSpreadDirection `MethodInfo*`.
+pub fn silent_aim_method_ptr() -> *mut c_void {
+    if let Ok(g) = CHAMS.lock() {
+        if let Some(c) = g.as_ref() {
+            return c.silent_aim_method();
+        }
+    }
+    std::ptr::null_mut()
+}
+
 pub fn update_method_ptr() -> *mut c_void {
     if let Ok(g) = CHAMS.lock() {
         if let Some(c) = g.as_ref() {

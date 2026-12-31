@@ -18,6 +18,7 @@ const PATH_FOV: &str = "/tmp/cmaim_fov";
 const PATH_SMOOTH: &str = "/tmp/cmaim_smooth";
 const PATH_SENS: &str = "/tmp/cmaim_sens";
 const PATH_ADS_MIN: &str = "/tmp/cmaim_ads_min";
+const PATH_SILENT: &str = "/tmp/cmaim_silent";
 const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
 const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 
@@ -36,6 +37,7 @@ struct Settings {
     smooth: f32,
     sens: f32,
     ads_min: f32,
+    silent: bool,
     visible_color: &'static str,
     occluded_color: &'static str,
 }
@@ -48,6 +50,7 @@ impl Default for Settings {
             smooth: DEFAULT_SMOOTH,
             sens: DEFAULT_SENS,
             ads_min: DEFAULT_ADS_MIN,
+            silent: false,
             visible_color: DEFAULT_VISIBLE_COLOR,
             occluded_color: DEFAULT_OCCLUDED_COLOR,
         }
@@ -64,6 +67,20 @@ fn read_f32(path: &str, default: f32) -> f32 {
 
 fn write_f32(path: &str, value: f32) -> io::Result<()> {
     fs::write(path, format!("{value:.4}\n"))
+}
+
+fn read_toggle(path: &str) -> bool {
+    match fs::read_to_string(path) {
+        Ok(s) => {
+            let t = s.trim().to_ascii_lowercase();
+            !(t == "0" || t == "false" || t == "off" || t == "no")
+        }
+        Err(_) => false,
+    }
+}
+
+fn write_toggle(path: &str, on: bool) -> io::Result<()> {
+    fs::write(path, if on { "1\n" } else { "0\n" })
 }
 
 fn normalize_hex(text: &str) -> Option<String> {
@@ -113,6 +130,7 @@ fn load_settings() -> Settings {
         smooth: read_f32(PATH_SMOOTH, d.smooth).clamp(0.0, 1.0),
         sens: read_f32(PATH_SENS, d.sens).clamp(0.05, 100.0),
         ads_min: read_f32(PATH_ADS_MIN, d.ads_min).clamp(0.0, 1.0),
+        silent: read_toggle(PATH_SILENT),
         visible_color: Box::leak(vis.into_boxed_str()),
         occluded_color: Box::leak(occ.into_boxed_str()),
     }
@@ -124,6 +142,7 @@ fn save_aim_settings(s: &Settings) -> io::Result<()> {
     write_f32(PATH_SMOOTH, s.smooth)?;
     write_f32(PATH_SENS, s.sens)?;
     write_f32(PATH_ADS_MIN, s.ads_min)?;
+    write_toggle(PATH_SILENT, s.silent)?;
     Ok(())
 }
 
@@ -154,6 +173,14 @@ fn print_settings() {
     );
     println!("  Sensitivity   : {:.2} counts/deg", s.sens);
     println!("  ADS threshold : {:.2}  (0..1)", s.ads_min);
+    println!(
+        "  Silent aim    : {}",
+        if s.silent {
+            "ON (bullet redirect, view still)"
+        } else {
+            "off"
+        }
+    );
     println!("  CHAMS visible : {}", s.visible_color);
     println!("  CHAMS occluded: {}", s.occluded_color);
 }
@@ -165,6 +192,7 @@ fn parse_key(key: &str) -> Option<&'static str> {
         "smooth" | "smoothing" => Some("smooth"),
         "sens" | "sensitivity" => Some("sens"),
         "ads-min" | "ads" | "ads-threshold" => Some("ads-min"),
+        "silent" | "silent-aim" => Some("silent"),
         "visible-color" | "visible" | "chams-visible" => Some("visible-color"),
         "occluded-color" | "occluded" | "chams-occluded" => Some("occluded-color"),
         _ => None,
@@ -172,6 +200,19 @@ fn parse_key(key: &str) -> Option<&'static str> {
 }
 
 fn apply_cli_value(settings: &mut Settings, key: &str, raw: &str) -> Result<String, String> {
+    if key == "silent" {
+        let on = match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => true,
+            "0" | "off" | "false" | "no" => false,
+            _ => return Err("silent must be on/off (or 1/0)".into()),
+        };
+        settings.silent = on;
+        write_toggle(PATH_SILENT, on).map_err(|e| e.to_string())?;
+        return Ok(format!(
+            "Silent aim {}",
+            if on { "enabled" } else { "disabled" }
+        ));
+    }
     if key == "visible-color" || key == "occluded-color" {
         let Some(hex) = normalize_hex(raw) else {
             return Err(format!("invalid color '{raw}' (expected #RRGGBB)"));
@@ -268,6 +309,10 @@ fn interactive_tui() -> io::Result<()> {
         println!("  6) CHAMS visible color");
         println!("  7) CHAMS occluded color");
         println!("  8) Reset defaults");
+        println!(
+            "  9) Toggle Silent aim (currently {})",
+            if load_settings().silent { "ON" } else { "off" }
+        );
         println!("  0) Exit");
         print!("Choose: ");
         io::stdout().flush()?;
@@ -358,6 +403,10 @@ fn interactive_tui() -> io::Result<()> {
                 Ok(()) => Ok(Some("Reset all settings to defaults".into())),
                 Err(e) => Err(e.to_string()),
             },
+            "9" => {
+                let next = !settings.silent;
+                apply_cli_value(&mut settings, "silent", if next { "on" } else { "off" }).map(Some)
+            }
             _ => {
                 println!("Unknown option.");
                 continue;
@@ -384,7 +433,7 @@ fn usage() {
          \tcmaim-settings --set <key> <value>  set one value\n\
          \tcmaim-settings <key> <value>        same as --set\n\
          Keys: aim-height (0.20-1.80), fov (1-180), smooth (0-1), sens, ads-min (0-1),\n\
-         \tvisible-color (#RRGGBB), occluded-color (#RRGGBB)"
+         \tsilent (on/off), visible-color (#RRGGBB), occluded-color (#RRGGBB)"
     );
 }
 
@@ -427,6 +476,9 @@ extern "C" {
     fn gtk_label_set_xalign(label: *mut GtkLabel, xalign: f32);
     fn gtk_label_set_wrap(label: *mut GtkLabel, wrap: c_int);
     fn gtk_button_new_with_label(label: *const c_char) -> *mut GtkWidget;
+    fn gtk_check_button_new_with_label(label: *const c_char) -> *mut GtkWidget;
+    fn gtk_check_button_get_active(btn: *mut GtkWidget) -> c_int;
+    fn gtk_check_button_set_active(btn: *mut GtkWidget, active: c_int);
     fn gtk_spin_button_new_with_range(min: f64, max: f64, step: f64) -> *mut GtkWidget;
     fn gtk_spin_button_get_value(spin: *mut GtkSpinButton) -> f64;
     fn gtk_spin_button_set_value(spin: *mut GtkSpinButton, value: f64);
@@ -475,6 +527,7 @@ struct Ui {
     smooth: *mut GtkSpinButton,
     sens: *mut GtkSpinButton,
     ads_min: *mut GtkSpinButton,
+    silent: *mut GtkWidget,
     visible_color: *mut GtkColorDialogButton,
     occluded_color: *mut GtkColorDialogButton,
 }
@@ -534,8 +587,8 @@ fn status_text() -> String {
         "not running"
     };
     format!(
-        "Game: {game}   |   cmaim: {cmaim}\nAim height: {:.2} m   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nCHAMS visible: {}   |   occluded: {}",
-        s.aim_height, s.fov, s.smooth, s.sens, s.ads_min, s.visible_color, s.occluded_color
+        "Game: {game}   |   cmaim: {cmaim}\nAim height: {:.2} m   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nSilent aim: {}   |   CHAMS visible: {}   |   occluded: {}",
+        s.aim_height, s.fov, s.smooth, s.sens, s.ads_min, if s.silent { "ON" } else { "off" }, s.visible_color, s.occluded_color
     )
 }
 
@@ -602,6 +655,7 @@ extern "C" fn on_apply_aim(_btn: *mut GtkButton, data: *mut c_void) {
             smooth: gtk_spin_button_get_value(ui.smooth) as f32,
             sens: gtk_spin_button_get_value(ui.sens) as f32,
             ads_min: gtk_spin_button_get_value(ui.ads_min) as f32,
+            silent: gtk_check_button_get_active(ui.silent) != 0,
             ..Settings::default()
         };
         if save_aim_settings(&s).is_ok() {
@@ -745,6 +799,11 @@ fn run_gui() -> bool {
         row(main_box, "Sensitivity (counts/deg)", sens);
         let ads_min = spin_new(0.0, 1.0, 0.05, 2, s.ads_min as f64);
         row(main_box, "ADS threshold (0..1)", ads_min);
+        let silent = gtk_check_button_new_with_label(
+            cstr("Silent aim (redirect bullets, view stays still)").as_ptr(),
+        );
+        gtk_check_button_set_active(silent, if s.silent { 1 } else { 0 });
+        gtk_box_append(main_box, silent);
         let apply_aim = gtk_button_new_with_label(cstr("Apply Aimbot Settings").as_ptr());
         gtk_box_append(main_box, apply_aim);
 
@@ -783,6 +842,7 @@ fn run_gui() -> bool {
             smooth: smooth as *mut GtkSpinButton,
             sens: sens as *mut GtkSpinButton,
             ads_min: ads_min as *mut GtkSpinButton,
+            silent,
             visible_color: visible_color as *mut GtkColorDialogButton,
             occluded_color: occluded_color as *mut GtkColorDialogButton,
         }));
@@ -929,6 +989,7 @@ mod tests {
         assert_eq!(parse_key("aim_height"), Some("aim-height"));
         assert_eq!(parse_key("FOV"), Some("fov"));
         assert_eq!(parse_key("ads_min"), Some("ads-min"));
+        assert_eq!(parse_key("silent"), Some("silent"));
         assert_eq!(parse_key("visible_color"), Some("visible-color"));
         assert_eq!(parse_key("occluded-color"), Some("occluded-color"));
         assert_eq!(parse_key("nope"), None);

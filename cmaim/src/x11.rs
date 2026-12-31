@@ -40,6 +40,8 @@ extern "C" {
     ) -> c_int;
 }
 
+/// X11 Button1Mask (left mouse button).
+const BUTTON1_MASK: c_uint = 1 << 8;
 /// X11 Button3Mask (right mouse button).
 const BUTTON3_MASK: c_uint = 1 << 10;
 
@@ -69,9 +71,7 @@ impl XInput {
         XFlush(self.display);
     }
 
-    /// Query the X server's current pointer button mask; true when the right
-    /// mouse button (Button3) is physically held.
-    pub unsafe fn right_button_down(&mut self) -> Option<bool> {
+    unsafe fn button_down(&mut self, mask_bit: c_uint) -> Option<bool> {
         if self.display.is_null() {
             return None;
         }
@@ -92,8 +92,19 @@ impl XInput {
         if ok == 0 {
             None
         } else {
-            Some((mask & BUTTON3_MASK) != 0)
+            Some((mask & mask_bit) != 0)
         }
+    }
+
+    /// Query the X server's current pointer button mask; true when the right
+    /// mouse button (Button3) is physically held.
+    pub unsafe fn right_button_down(&mut self) -> Option<bool> {
+        self.button_down(BUTTON3_MASK)
+    }
+
+    /// True when the left mouse button (Button1, fire) is physically held.
+    pub unsafe fn left_button_down(&mut self) -> Option<bool> {
+        self.button_down(BUTTON1_MASK)
     }
 }
 

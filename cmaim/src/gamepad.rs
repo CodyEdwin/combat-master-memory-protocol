@@ -31,6 +31,8 @@ fn eviocgabs(axis: u32) -> u64 {
 
 /// Linux input ABS_Z (Xbox left trigger / ADS on this setup).
 const ABS_Z: u32 = 2;
+/// Linux input ABS_RZ (Xbox right trigger / fire on this setup).
+const ABS_RZ: u32 = 5;
 /// Trigger value above this is considered held (range 0..=1023).
 const TRIGGER_THRESHOLD: i32 = 200;
 
@@ -74,8 +76,7 @@ impl Gamepad {
             .and_then(|p| OpenOptions::new().read(true).open(p).ok());
     }
 
-    /// Current left-trigger held state, or None if the device is unavailable.
-    pub fn left_trigger_down(&mut self) -> Option<bool> {
+    fn trigger_down_axis(&mut self, axis: u32) -> Option<bool> {
         // Reopen about once a second so a controller disconnect/reconnect
         // (which can recreate the same by-id path) never leaves us on a stale
         // evdev fd.
@@ -89,13 +90,23 @@ impl Gamepad {
             }
             let file = self.file.as_ref()?;
             let mut info = InputAbsInfo::default();
-            let r = unsafe { ioctl(file.as_raw_fd(), eviocgabs(ABS_Z), &mut info) };
+            let r = unsafe { ioctl(file.as_raw_fd(), eviocgabs(axis), &mut info) };
             if r == 0 {
                 return Some(trigger_down(info.value));
             }
             self.file = None;
         }
         None
+    }
+
+    /// Current left-trigger held state, or None if the device is unavailable.
+    pub fn left_trigger_down(&mut self) -> Option<bool> {
+        self.trigger_down_axis(ABS_Z)
+    }
+
+    /// Current right-trigger held state (fire), or None if unavailable.
+    pub fn right_trigger_down(&mut self) -> Option<bool> {
+        self.trigger_down_axis(ABS_RZ)
     }
 }
 

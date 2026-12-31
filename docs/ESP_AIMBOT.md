@@ -4,6 +4,7 @@ Opt-in external additions to the read-only `cmread` toolkit. Separate Rust crate
 
 ```
 chams/src/chams.rs        in-process helper: CHAMS colouring + live camera/player state publisher
+chams/src/hook.rs         Update trampoline + inline GetRandomSpreadDirection silent-aim hook
 overlay/src/lib.rs        pure-Rust X11 ARGB visual + XRender click-through overlay
 overlay/src/projection.rs world→screen pinhole projection
 cmaim/src/main.rs         memory readers, ESP loop, selftest, state file consumers
@@ -53,10 +54,24 @@ window has an empty XShape input region so it stays click-through.
 - **Launch / Restart Game + Inject** runs `~/cm.sh` in a terminal (starts the
   game if needed, injects chams, starts cmaim with ESP + aimbot).
 - **Aimbot**: aim height above feet with presets (Stomach `0.85`, Chest `1.00`,
-  Upper `1.20`, Head `1.50`), target FOV, smoothing, sensitivity, ADS threshold.
+  Upper `1.20`, Head `1.50`), target FOV, smoothing, sensitivity, ADS threshold,
+  and a **Silent aim** checkbox.
 - **CHAMS Colors**: color pickers for in-sight (visible, default `#00FF00`) and
   behind-walls (occluded, default `#FF1414`) colors, applied live.
 - Changes write the `/tmp` control files below immediately; no restart needed.
+
+## Silent aim
+
+With `/tmp/cmaim_silent` enabled (GUI checkbox or `cmaim-settings silent on`),
+the aimbot does **not** move the mouse/camera. Instead, while ADS is held **or
+fire is held (including hip-fire)**, cmaim selects/locks the chest target and
+atomically writes the normalized camera→target direction to
+`/tmp/cm_silent_target.txt`. `chams` inline-hooks the epilogue of
+`PlayerArming.GetRandomSpreadDirection` and replaces every returned
+`List<Vector3>` shot direction with that vector, so the shot/bullet is sent in
+the target direction while the view stays where the player is looking. When
+fire/ADS is released the target file is removed and the hook leaves shot
+directions untouched. Disable silent aim to restore view-moving aimbot behavior.
 
 CLI examples:
 
@@ -85,6 +100,8 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
 | `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
+| `/tmp/cmaim_silent` | `1`/`on` = silent aim (bullet redirect, view still), `0`/off = normal view aimbot |
+| `/tmp/cm_silent_target.txt` | written by cmaim: normalized shot direction for the chams silent-aim hook |
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
 | `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |
 | `/tmp/cm_players_state.txt` | written by `chams`: `player <root> <x> <y> <z> <local> <alive>` actual Transform positions |
@@ -237,10 +254,15 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   holding the ADS trigger in canted stance (`canted=true`, physical `pad=true`,
   `local_ads` rising) engages via the evdev trigger gate.
 - **Settings GUI/CLI:** `cmaim-settings` GTK4 window verified live (shows game/cmaim
-  status, aim height presets/spin, aimbot tuning, CHAMS color pickers, launch
-  button); CLI color/aim-height changes were observed live in
-  `/tmp/cmchams.log` (`color update: occluded/visible`) and cmaim applies
+  status, aim height presets/spin, aimbot tuning, silent-aim checkbox, CHAMS
+  color pickers, launch button); CLI color/aim-height changes were observed live
+  in `/tmp/cmchams.log` (`color update: occluded/visible`) and cmaim applies
   `/tmp/cmaim_aim_height` every frame.
+- **Silent aim:** hook installed live (`silent aim hook installed:
+  method=... GetRandomSpreadDirection ...`) and verified in-match by the user
+  with ADS shots (view stayed still, shots redirected). Hip-fire fire input
+  (Xbox right trigger `ABS_RZ` / left mouse / `PlayerAutoFire._isWantFire`) is
+  included in the silent-aim gate.
 - **Tests:** `make test` passes 7 cmread + 10 chams + 4 projection + 16 cmaim
   + 2 cmaim-settings tests; `make lint` and `make build` pass on the final
   workspace.
