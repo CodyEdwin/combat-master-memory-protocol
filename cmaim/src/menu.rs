@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use cmoverlay::font::text_width;
 use cmoverlay::{Overlay, Surface};
 
-pub const PATH_AIM_HEIGHT: &str = "/tmp/cmaim_aim_height";
+pub const PATH_AIM_PRESET: &str = "/tmp/cmaim_aim_preset";
 pub const PATH_FOV: &str = "/tmp/cmaim_fov";
 pub const PATH_SMOOTH: &str = "/tmp/cmaim_smooth";
 pub const PATH_SENS: &str = "/tmp/cmaim_sens";
@@ -20,8 +20,11 @@ pub const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
 pub const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 pub const PATH_AIM_OFF: &str = "/tmp/cmaim_aim_off";
 pub const PATH_AIM_DEBUG: &str = "/tmp/cmaim_aim_debug";
+pub const PATH_CHAMS_WIREFRAME: &str = "/tmp/cmaim_chams_wireframe";
 
-pub const DEFAULT_AIM_HEIGHT: f32 = 1.00;
+pub const DEFAULT_AIM_PRESET: u8 = 2;
+pub const AIM_PRESETS: [&str; 5] = ["HEAD", "NECK", "CHEST", "STOMACH", "LEGS"];
+pub const AIM_PRESET_KEYS: [&str; 5] = ["head", "neck", "chest", "stomach", "legs"];
 pub const DEFAULT_FOV: f32 = 25.0;
 pub const DEFAULT_SMOOTH: f32 = 0.25;
 pub const DEFAULT_SENS: f32 = 5.7;
@@ -57,7 +60,7 @@ pub enum Action {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
-    pub aim_height: f32,
+    pub aim_preset: u8,
     pub fov: f32,
     pub smooth: f32,
     pub sens: f32,
@@ -66,12 +69,13 @@ pub struct Settings {
     pub canted_ads: bool,
     pub visible_color: String,
     pub occluded_color: String,
+    pub chams_wireframe: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            aim_height: DEFAULT_AIM_HEIGHT,
+            aim_preset: DEFAULT_AIM_PRESET,
             fov: DEFAULT_FOV,
             smooth: DEFAULT_SMOOTH,
             sens: DEFAULT_SENS,
@@ -80,6 +84,7 @@ impl Default for Settings {
             canted_ads: false,
             visible_color: DEFAULT_VISIBLE_COLOR.into(),
             occluded_color: DEFAULT_OCCLUDED_COLOR.into(),
+            chams_wireframe: false,
         }
     }
 }
@@ -118,6 +123,10 @@ fn write_toggle(path: &str, on: bool) {
     write_control(path, if on { "1\n" } else { "0\n" });
 }
 
+fn write_f32(path: &str, v: f32) {
+    write_control(path, &format!("{v:.4}\n"));
+}
+
 fn read_hex(path: &str, default: &str) -> String {
     fs::read_to_string(path)
         .ok()
@@ -130,15 +139,19 @@ fn read_hex(path: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-fn write_f32(path: &str, v: f32) {
-    write_control(path, &format!("{v:.4}\n"));
-}
-
 impl Settings {
     pub fn load() -> Self {
         let d = Self::default();
         Self {
-            aim_height: read_f32(PATH_AIM_HEIGHT, d.aim_height).clamp(0.2, 1.8),
+            aim_preset: fs::read_to_string(PATH_AIM_PRESET)
+                .ok()
+                .and_then(|t| {
+                    AIM_PRESET_KEYS
+                        .iter()
+                        .position(|k| t.trim().eq_ignore_ascii_case(k))
+                })
+                .map(|i| i as u8)
+                .unwrap_or(d.aim_preset),
             fov: read_f32(PATH_FOV, d.fov).clamp(1.0, 180.0),
             smooth: read_f32(PATH_SMOOTH, d.smooth).clamp(0.0, 1.0),
             sens: read_f32(PATH_SENS, d.sens).clamp(0.05, 100.0),
@@ -147,11 +160,13 @@ impl Settings {
             canted_ads: read_toggle(PATH_CANTED_ADS, false),
             visible_color: read_hex(PATH_VISIBLE_COLOR, DEFAULT_VISIBLE_COLOR),
             occluded_color: read_hex(PATH_OCCLUDED_COLOR, DEFAULT_OCCLUDED_COLOR),
+            chams_wireframe: read_toggle(PATH_CHAMS_WIREFRAME, false),
         }
     }
 
     pub fn save_aim(&self) {
-        write_f32(PATH_AIM_HEIGHT, self.aim_height);
+        let idx = (self.aim_preset as usize).min(AIM_PRESETS.len() - 1);
+        write_control(PATH_AIM_PRESET, &format!("{}\n", AIM_PRESET_KEYS[idx]));
         write_f32(PATH_FOV, self.fov);
         write_f32(PATH_SMOOTH, self.smooth);
         write_f32(PATH_SENS, self.sens);
@@ -163,6 +178,7 @@ impl Settings {
     pub fn save_colors(&self) {
         write_control(PATH_VISIBLE_COLOR, &format!("{}\n", self.visible_color));
         write_control(PATH_OCCLUDED_COLOR, &format!("{}\n", self.occluded_color));
+        write_toggle(PATH_CHAMS_WIREFRAME, self.chams_wireframe);
     }
 
     pub fn reset_to_defaults(&mut self) {
@@ -233,7 +249,7 @@ impl Menu {
         match self.page {
             Page::Main => 3,
             Page::Aimbot => 7,
-            Page::Chams => 2,
+            Page::Chams => 3,
             Page::System => 4,
         }
     }
@@ -264,8 +280,8 @@ impl Menu {
             ],
             Page::Aimbot => vec![
                 Row {
-                    label: "AIM HEIGHT",
-                    value: format!("{:.2} M", s.aim_height),
+                    label: "AIM AREA",
+                    value: AIM_PRESETS[(s.aim_preset as usize).min(AIM_PRESETS.len() - 1)].into(),
                 },
                 Row {
                     label: "TARGET FOV",
@@ -300,6 +316,10 @@ impl Menu {
                 Row {
                     label: "OCCLUDED COLOR",
                     value: s.occluded_color.clone(),
+                },
+                Row {
+                    label: "WIREFRAME MODE",
+                    value: if s.chams_wireframe { "ON" } else { "OFF" }.into(),
                 },
             ],
             Page::System => vec![
@@ -384,7 +404,12 @@ impl Menu {
             Page::Aimbot => {
                 let s = &mut self.settings;
                 match sel {
-                    0 => s.aim_height = adjust_f32(s.aim_height, 0.05 * d, 0.20, 1.80),
+                    0 if dir != 0 => {
+                        let n = AIM_PRESETS.len() as i32;
+                        let idx = (s.aim_preset as i32 + dir).rem_euclid(n);
+                        let _ = d;
+                        s.aim_preset = idx as u8;
+                    }
                     1 => s.fov = adjust_f32(s.fov, 1.0 * d, 1.0, 180.0),
                     2 => s.smooth = adjust_f32(s.smooth, 0.05 * d, 0.0, 1.0),
                     3 => s.sens = adjust_f32(s.sens, 0.1 * d, 0.05, 100.0),
@@ -404,6 +429,7 @@ impl Menu {
                     1 => {
                         s.occluded_color = cycle_color(&s.occluded_color, OCCLUDED_PALETTE, dir);
                     }
+                    2 if dir != 0 => s.chams_wireframe = !s.chams_wireframe,
                     _ => {}
                 }
                 s.save_colors();
@@ -464,13 +490,18 @@ impl Menu {
         }
     }
 
+    pub fn preset_key(&self) -> &'static str {
+        let idx = (self.settings.aim_preset as usize).min(AIM_PRESETS.len() - 1);
+        AIM_PRESET_KEYS[idx]
+    }
+
     pub fn cache_key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.open as u8,
             self.page as u8,
             self.selected(),
-            self.settings.aim_height,
+            self.settings.aim_preset,
             self.settings.fov,
             self.settings.smooth,
             self.settings.sens,
@@ -481,6 +512,7 @@ impl Menu {
             self.settings.occluded_color,
             self.aim_on as u8,
             self.aim_debug_on as u8,
+            self.settings.chams_wireframe as u8,
             ""
         )
     }

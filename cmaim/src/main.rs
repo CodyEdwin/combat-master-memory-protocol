@@ -58,6 +58,7 @@ const COL_AIM_TARGET: u32 = 0x00FFD0;
 const COL_AIM_NEXT: u32 = 0xFF9000;
 
 const SILENT_FLAG_PATH: &str = "/tmp/cmaim_silent";
+const AIM_PRESET_PATH: &str = "/tmp/cmaim_aim_preset";
 const SILENT_TARGET_PATH: &str = "/tmp/cm_silent_target.txt";
 const SILENT_TARGET_TMP: &str = "/tmp/cm_silent_target.tmp";
 
@@ -277,34 +278,72 @@ fn apply_player_bounds(players: &mut [PlayerTarget], bounds: Option<&PlayerPosit
     }
 }
 
-/// Reference standing body height used to convert the configured aim height
-/// into a body-height fraction; crouching/prone players then get a proportionally
-/// lower aim point that still lands on their torso/head.
-const STANDING_BODY_HEIGHT: f32 = 2.40;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AimArea {
+    Head,
+    Neck,
+    Chest,
+    Stomach,
+    Legs,
+}
 
-fn adaptive_aim_y(feet_y: f32, configured_h: f32, bounds: Option<(f32, f32)>) -> f32 {
-    let h = if configured_h.is_finite() {
-        configured_h.clamp(0.2, 1.8)
-    } else {
-        CHEST_HEIGHT
-    };
+impl AimArea {
+    fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "head" => Self::Head,
+            "neck" => Self::Neck,
+            "stomach" | "mid" | "waist" | "lower_torso" | "lower-torso" => Self::Stomach,
+            "legs" | "leg" | "lower" | "lower-body" => Self::Legs,
+            _ => Self::Chest,
+        }
+    }
+
+    /// Fraction of the live rendered body bounds (bottom..top) for each area.
+    fn body_fraction(self) -> f32 {
+        match self {
+            Self::Head => 0.90,
+            Self::Neck => 0.82,
+            Self::Chest => 0.68,
+            Self::Stomach => 0.52,
+            Self::Legs => 0.28,
+        }
+    }
+
+    /// Fallback height above feet when body bounds are unavailable.
+    fn fallback_height(self) -> f32 {
+        match self {
+            Self::Head => 1.65,
+            Self::Neck => 1.48,
+            Self::Chest => 1.15,
+            Self::Stomach => 0.90,
+            Self::Legs => 0.50,
+        }
+    }
+}
+
+fn read_aim_area() -> AimArea {
+    fs::read_to_string(AIM_PRESET_PATH)
+        .map(|s| AimArea::parse(&s))
+        .unwrap_or(AimArea::Chest)
+}
+
+fn adaptive_aim_y(feet_y: f32, area: AimArea, bounds: Option<(f32, f32)>) -> f32 {
     if let Some((ymin, ymax)) = bounds {
         let span = ymax - ymin;
         if span.is_finite() && (0.25..=3.0).contains(&span) {
-            let frac = (h / STANDING_BODY_HEIGHT).clamp(0.08, 0.92);
-            return ymin + frac * span;
+            return ymin + area.body_fraction() * span;
         }
     }
-    feet_y + h
+    feet_y + area.fallback_height()
 }
 
-/// Apply the live aim-point height (metres above the feet) to all targets.
-/// When chams publishes rendered body bounds, scale by actual body height so
-/// crouching/prone/jumping enemies are still hit (e.g. chest 1.0 m becomes
-/// ~0.67 m on a 1.2 m tall crouched model).
-fn apply_aim_height(players: &mut [PlayerTarget], aim_height: f32) {
+/// Apply the selected anatomical aim area (head/neck/chest/stomach/legs) to
+/// every target using its live rendered body bounds. This automatically tracks
+/// crouching, prone, sliding and jumping enemies instead of using a fixed
+/// standing height.
+fn apply_aim_height(players: &mut [PlayerTarget], area: AimArea) {
     for p in players.iter_mut() {
-        let y = adaptive_aim_y(p.feet.y, aim_height, p.bounds);
+        let y = adaptive_aim_y(p.feet.y, area, p.bounds);
         p.aim = Vec3::new(p.feet.x, y, p.feet.z);
     }
 }
@@ -978,10 +1017,7 @@ fn main() {
     if opts.selftest {
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
-        apply_aim_height(
-            &mut players,
-            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT),
-        );
+        apply_aim_height(&mut players, read_aim_area());
         let cam = game.camera();
         println!("selftest pid={} players={}", game.pid, players.len());
         if let Some(c) = cam {
@@ -1131,14 +1167,14 @@ fn main() {
             }
         }
         let want_fire = local.map(|p| p.want_fire).unwrap_or(false);
-        // Apply aim height after menu input so an in-menu adjustment moves the
-        // marker/aim point on the same frame even before the file re-read.
-        let aim_height = if menu.open {
-            menu.settings.aim_height
+        // Apply aim area after menu input so an in-menu preset change moves
+        // the marker/aim point on the same frame.
+        let aim_area = if menu.open {
+            AimArea::parse(menu.preset_key())
         } else {
-            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT)
+            read_aim_area()
         };
-        apply_aim_height(&mut players, aim_height);
+        apply_aim_height(&mut players, aim_area);
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
         let silent = read_silent_flag(SILENT_FLAG_PATH);
@@ -1370,20 +1406,24 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_aim_height_scales_with_crouch_bounds() {
-        // Measured standing rendered bounds are ~2.4 m tall: chest 1.0 m
-        // stays at 1.0 m above the body bottom.
-        let standing = adaptive_aim_y(0.0, 1.0, Some((0.0, 2.4)));
-        assert!((standing - 1.0).abs() < 1e-3);
-        // Crouched rendered bounds ~1.7 m tall: same chest fraction lands
-        // at ~0.71 m, inside the crouched torso instead of over the head.
-        let crouched = adaptive_aim_y(0.0, 1.0, Some((0.0, 1.7)));
-        assert!((crouched - 0.7083).abs() < 1e-3);
-        // Head aim on crouched body moves down proportionally.
-        let head = adaptive_aim_y(0.0, 1.5, Some((0.0, 1.7)));
-        assert!((head - 1.0625).abs() < 0.01);
-        // Legacy path without bounds uses feet + configured height.
-        assert!((adaptive_aim_y(0.1, 1.0, None) - 1.1).abs() < 1e-4);
+    fn aim_area_presets_follow_live_body_bounds() {
+        // Standing rendered bounds 0..2.4: head/neck/chest/stomach/legs land
+        // in their anatomical zones.
+        assert!((adaptive_aim_y(0.0, AimArea::Head, Some((0.0, 2.4))) - 2.16).abs() < 1e-3);
+        assert!((adaptive_aim_y(0.0, AimArea::Neck, Some((0.0, 2.4))) - 1.968).abs() < 1e-3);
+        assert!((adaptive_aim_y(0.0, AimArea::Chest, Some((0.0, 2.4))) - 1.632).abs() < 1e-3);
+        assert!((adaptive_aim_y(0.0, AimArea::Stomach, Some((0.0, 2.4))) - 1.248).abs() < 1e-3);
+        assert!((adaptive_aim_y(0.0, AimArea::Legs, Some((0.0, 2.4))) - 0.672).abs() < 1e-3);
+        // Crouched body bounds 0..1.6: chest moves down to 1.088 m.
+        let crouch_chest = adaptive_aim_y(0.0, AimArea::Chest, Some((0.0, 1.6)));
+        assert!((crouch_chest - 1.088).abs() < 1e-3);
+        // Fallback without bounds uses fixed standing area heights.
+        assert!((adaptive_aim_y(0.1, AimArea::Head, None) - 1.75).abs() < 1e-4);
+        assert!((adaptive_aim_y(0.1, AimArea::Chest, None) - 1.25).abs() < 1e-4);
+        assert_eq!(AimArea::parse("neck"), AimArea::Neck);
+        assert_eq!(AimArea::parse("stomach"), AimArea::Stomach);
+        assert_eq!(AimArea::parse("legs"), AimArea::Legs);
+        assert_eq!(AimArea::parse("unknown"), AimArea::Chest);
     }
 
     #[test]

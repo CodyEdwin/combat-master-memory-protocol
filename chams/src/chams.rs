@@ -189,6 +189,18 @@ pub struct Chams {
     cheat_toggles: crate::cheats::Toggles,
     cheat_on_ads_input: usize,
     cheat_canted_patch: Option<Vec<(usize, u8)>>,
+    smr_get_shared_mesh: *mut c_void,
+    mf_get_shared_mesh: *mut c_void,
+    go_get_component: *mut c_void,
+    mesh_filter_type: *mut c_void,
+    mesh_get_submesh_count: *mut c_void,
+    mesh_get_triangles: *mut c_void,
+    mesh_set_indices: *mut c_void,
+    array_create_instance: *mut c_void,
+    int32_type: *mut c_void,
+    wireframe_on: bool,
+    wireframe_modified: HashSet<usize>,
+    wireframe_saved: Vec<(*mut c_void, i32, *mut c_void, *mut c_void)>,
 
     /// Renderer pointer -> material last assigned.
     applied_renderers: HashMap<usize, *mut c_void>,
@@ -272,6 +284,52 @@ impl Chams {
             0
         } else {
             method_code(api.method(player_arming, "OnAdsInput", 1))
+        };
+        let mesh_cls = api.find_class(images, core, "UnityEngine", "Mesh");
+        let smr_cls = api.find_class(images, core, "UnityEngine", "SkinnedMeshRenderer");
+        let array_cls = api.find_class_any(images, "System", "Array");
+        let int32_cls = api.find_class_any(images, "System", "Int32");
+        let smr_get_shared_mesh = if smr_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(smr_cls, "get_sharedMesh", 0)
+        };
+        let mesh_filter_cls = api.find_class(images, core, "UnityEngine", "MeshFilter");
+        let mf_get_shared_mesh = if mesh_filter_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(mesh_filter_cls, "get_sharedMesh", 0)
+        };
+        let go_get_component = api.method_with_param_kind(game_object_cls, "GetComponent", 1, 0, 0x12);
+        let mesh_filter_type = if mesh_filter_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            (api.type_get_object)((api.class_get_type)(mesh_filter_cls))
+        };
+        let mesh_get_submesh_count = if mesh_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(mesh_cls, "get_subMeshCount", 0)
+        };
+        let mesh_get_triangles = if mesh_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(mesh_cls, "GetTriangles", 1)
+        };
+        let mesh_set_indices = if mesh_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(mesh_cls, "SetIndices", 3)
+        };
+        let array_create_instance = if array_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(array_cls, "CreateInstance", 2)
+        };
+        let int32_type = if int32_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            (api.type_get_object)((api.class_get_type)(int32_cls))
         };
         let set_shared_material = api.method(renderer_cls, "set_sharedMaterial", 1);
         let get_shared_materials = api.method(renderer_cls, "get_sharedMaterials", 0);
@@ -371,6 +429,18 @@ impl Chams {
             cheat_toggles: crate::cheats::Toggles::default(),
             cheat_on_ads_input,
             cheat_canted_patch: None,
+            smr_get_shared_mesh,
+            mf_get_shared_mesh,
+            go_get_component,
+            mesh_filter_type,
+            mesh_get_submesh_count,
+            mesh_get_triangles,
+            mesh_set_indices,
+            array_create_instance,
+            int32_type,
+            wireframe_on: false,
+            wireframe_modified: HashSet::new(),
+            wireframe_saved: Vec::new(),
             applied_renderers: HashMap::new(),
             original_materials: HashMap::new(),
             visibility_state: HashMap::new(),
@@ -484,9 +554,184 @@ impl Chams {
         }
     }
 
+    /// Create a managed System.Int32[] via Array.CreateInstance(typeof(int), len).
+    unsafe fn new_int_array(&self, len: usize) -> Option<*mut c_void> {
+        if self.array_create_instance.is_null() || self.int32_type.is_null() {
+            return None;
+        }
+        let mut n = len as i32;
+        let mut params = [self.int32_type, &mut n as *mut i32 as *mut c_void];
+        let (ret, exc) =
+            self.api
+                .invoke(self.array_create_instance, std::ptr::null_mut(), &mut params);
+        if !exc.is_null() || ret.is_null() {
+            return None;
+        }
+        Some(ret)
+    }
+
+    unsafe fn set_mesh_indices(&self, mesh: *mut c_void, arr: *mut c_void, topology: i32, sub: i32) -> bool {
+        if self.mesh_set_indices.is_null() || mesh.is_null() || arr.is_null() {
+            return false;
+        }
+        let mut topo = topology;
+        let mut submesh = sub;
+        let mut params = [
+            arr,
+            &mut topo as *mut i32 as *mut c_void,
+            &mut submesh as *mut i32 as *mut c_void,
+        ];
+        let (_, exc) = self.api.invoke(self.mesh_set_indices, mesh, &mut params);
+        exc.is_null()
+    }
+
+    /// Convert mapped player SkinnedMeshRenderer shared meshes to Line topology,
+    /// turning the CHAMS fill into a colored triangle wireframe.
+    unsafe fn wireframe_enable(&mut self) {
+        if self.smr_get_shared_mesh.is_null()
+            || self.mesh_get_submesh_count.is_null()
+            || self.mesh_get_triangles.is_null()
+            || self.mesh_set_indices.is_null()
+            || self.array_create_instance.is_null()
+            || self.int32_type.is_null()
+        {
+            crate::log::log_once(
+                "wireframe-methods-missing",
+                "wireframe unavailable: Mesh/SkinnedMeshRenderer/Array methods missing",
+            );
+            return;
+        }
+        let renderers: Vec<*mut c_void> = self
+            .actor_renderers
+            .values()
+            .flat_map(|v| v.iter().copied())
+            .collect();
+        let mut seen_types = 0usize;
+        for r in renderers {
+            if r.is_null() || !is_alive(r) {
+                continue;
+            }
+            let cls = object_class_name(r);
+            if seen_types < 4 {
+                crate::log::log_once(
+                    &format!("wire-cls-{seen_types}"),
+                    &format!("wireframe renderer class: {cls}"),
+                );
+                seen_types += 1;
+            }
+            let mesh = if cls.contains("SkinnedMeshRenderer") {
+                self.invoke0(self.smr_get_shared_mesh, r)
+            } else if !self.go_get_component.is_null()
+                && !self.mf_get_shared_mesh.is_null()
+                && !self.mesh_filter_type.is_null()
+            {
+                let go = self.invoke0(self.comp_get_game_object, r);
+                if go.is_null() {
+                    continue;
+                }
+                let mut params = [self.mesh_filter_type];
+                let (mf, exc) = self.api.invoke(self.go_get_component, go, &mut params);
+                if !exc.is_null() || mf.is_null() {
+                    continue;
+                }
+                self.invoke0(self.mf_get_shared_mesh, mf)
+            } else {
+                continue;
+            };
+            if mesh.is_null() || self.wireframe_modified.contains(&(mesh as usize)) {
+                continue;
+            }
+            let cnt_ret = self.invoke0(self.mesh_get_submesh_count, mesh);
+            if cnt_ret.is_null() {
+                continue;
+            }
+            let count = *((cnt_ret as *const u8).add(0x10) as *const i32);
+            if !(1..=16).contains(&count) {
+                continue;
+            }
+            let mut converted = false;
+            for sub in 0..count {
+                let mut s_arg = sub;
+                let mut params = [&mut s_arg as *mut i32 as *mut c_void];
+                let (tri, exc) = self
+                    .api
+                    .invoke(self.mesh_get_triangles, mesh, &mut params);
+                if !exc.is_null() || tri.is_null() {
+                    continue;
+                }
+                let len = *((tri as *const u8).add(0x18) as *const i32);
+                if len < 3 || len % 3 != 0 || len > 2_000_000 {
+                    continue;
+                }
+                let Some(lines) = self.new_int_array(len as usize * 2) else {
+                    crate::log::log_once(
+                        "wireframe-array-fail",
+                        "wireframe: Array.CreateInstance(int[]) failed",
+                    );
+                    continue;
+                };
+                let src = (tri as *const u8).add(0x20) as *const i32;
+                let dst = (lines as *mut u8).add(0x20) as *mut i32;
+                for t in 0..(len as usize / 3) {
+                    let a = *src.add(t * 3);
+                    let b = *src.add(t * 3 + 1);
+                    let c = *src.add(t * 3 + 2);
+                    let o = t * 6;
+                    *dst.add(o) = a;
+                    *dst.add(o + 1) = b;
+                    *dst.add(o + 2) = b;
+                    *dst.add(o + 3) = c;
+                    *dst.add(o + 4) = c;
+                    *dst.add(o + 5) = a;
+                }
+                if self.set_mesh_indices(mesh, lines, 2, sub) {
+                    let handle = (self.api.gchandle_new)(tri, 0);
+                    self.wireframe_saved.push((mesh, sub, tri, handle));
+                    converted = true;
+                }
+            }
+            if converted {
+                self.wireframe_modified.insert(mesh as usize);
+            }
+        }
+        if !self.wireframe_saved.is_empty() {
+            crate::log::log_once(
+                "wireframe-log",
+                &format!(
+                    "chams wireframe enabled: {} mesh submeshes converted",
+                    self.wireframe_saved.len()
+                ),
+            );
+        }
+    }
+
+    unsafe fn wireframe_disable(&mut self) {
+        let saved = std::mem::take(&mut self.wireframe_saved);
+        for (mesh, sub, orig, handle) in saved {
+            if !mesh.is_null() && !orig.is_null() {
+                let _ = self.set_mesh_indices(mesh, orig, 0, sub);
+            }
+            if !handle.is_null() {
+                (self.api.gchandle_free)(handle);
+            }
+        }
+        self.wireframe_modified.clear();
+    }
+
     /// Apply live GUI toggles.
     unsafe fn apply_cheats(&mut self) {
         self.set_canted_ads_patch(self.cheat_toggles.canted_ads);
+        let want_wire = self.cheat_toggles.chams_wireframe;
+        if want_wire && !self.wireframe_on {
+            self.wireframe_on = true;
+            self.wireframe_enable();
+        } else if !want_wire && self.wireframe_on {
+            self.wireframe_disable();
+            self.wireframe_on = false;
+            crate::log::log_line("chams wireframe disabled");
+        } else if want_wire && self.ticks % 30 == 0 {
+            self.wireframe_enable();
+        }
     }
 
     /// Re-read color override files and update the live materials in place.
@@ -1064,6 +1309,16 @@ impl Chams {
                 if !is_alive(r) {
                     continue;
                 }
+                let layer = self
+                    .renderer_layers
+                    .get(&(r as usize))
+                    .copied()
+                    .unwrap_or(15);
+                // Only character body layers (Player=14, PlayerRagdoll=15);
+                // ignore weapons/obstacles/actor props that skew body height.
+                if layer != 14 && layer != 15 {
+                    continue;
+                }
                 let b = self.invoke0(self.bounds_getter, r);
                 if b.is_null() {
                     continue;
@@ -1289,6 +1544,10 @@ impl Chams {
             if !self.last_summary.is_empty() {
                 log_line("players gone: clearing CHAMS state");
                 self.last_summary.clear();
+            }
+            if self.wireframe_on {
+                self.wireframe_disable();
+                self.wireframe_on = false;
             }
             self.restore_all_colored();
             self.match_active = false;

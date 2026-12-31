@@ -121,20 +121,40 @@ bottom-left HUD box. Live-validated on PID 66425: idle match screenshot showed
 orange `NEXT ANG 2.2 DIST 13.4M` reticle/label on the nearest enemy and yellow
 aim-point crosshairs on the rest.
 
-### Crouch-aware adaptive aim height
+### Crouch-aware anatomical aim areas
 
-`chams` now publishes each player's real rendered body vertical bounds to
+`chams` publishes each player's real rendered body vertical bounds to
 `/tmp/cm_player_bounds.txt` (`bounds <hex root> <ymin> <ymax>`) every ~10
-Update ticks, aggregated from the mapped body renderers' world-space
-`Renderer.bounds` near each player (stray/far bounds filtered out). `cmaim`
-applies the configured aim height as a fraction of the measured 2.4 m standing
-rendered span and places the aim point inside those live bounds: e.g. chest
-`1.00 m` lands at ~1.0 m on a 2.4 m standing rendered body and ~0.71 m on a
-1.7 m crouched body; head `1.50 m` follows the head down. If bounds are
-unavailable it falls back to the old `feet + aim_height` formula. This fixes
-shooting over crouched/prone/sliding enemies (and also adapts to airborne
-bodies). Live bounds verified on PID 75403 (`bounds 7f0aceff0d20 -0.0313
-2.3493` for a standing player).
+Update ticks, aggregated from mapped body renderers on Player/PlayerRagdoll
+layers (14/15), world-space `Renderer.bounds`, stray/far bounds filtered out.
+The numeric aim-height control was replaced by anatomical presets stored in
+`/tmp/cmaim_aim_preset`:
+
+| preset | fraction of live body bounds |
+|---|---|
+| `head` | 0.90 |
+| `neck` | 0.82 |
+| `chest` | 0.68 |
+| `stomach` | 0.52 |
+| `legs` | 0.28 |
+
+`cmaim` computes the aim point as `ymin + fraction * (ymax - ymin)` from those
+live bounds every frame, so crisp crouch/prone/slide/jump poses move the aim
+point with the actual body instead of shooting over the head. Menu:
+**AIMBOT → AIM AREA** cycles the five presets (also GUI preset buttons and
+`cmaim-settings --set aim-area chest`). If bounds are unavailable it falls back
+to fixed standing heights per area (head 1.65, neck 1.48, chest 1.15, stomach
+0.90, legs 0.50 m). Bounds live-verified on PID 79164 (`bounds ... -0.0650
+2.2877`).
+
+### CHAMS wireframe mode
+
+Menu **CHAMS COLORS → WIREFRAME MODE** (`/tmp/cmaim_chams_wireframe`, default
+OFF) converts mapped player `SkinnedMeshRenderer.sharedMesh` submeshes to
+`MeshTopology.Lines` (original triangle index arrays saved/rooted and restored
+when toggled off or when players leave), so the green/red CHAMS material draws
+the actual player body triangle edges as a wireframe instead of a solid fill.
+visibility
 
 ### In-menu setting writes
 

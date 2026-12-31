@@ -13,7 +13,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process::Command;
 
-const PATH_AIM_HEIGHT: &str = "/tmp/cmaim_aim_height";
+const PATH_AIM_PRESET: &str = "/tmp/cmaim_aim_preset";
 const PATH_FOV: &str = "/tmp/cmaim_fov";
 const PATH_SMOOTH: &str = "/tmp/cmaim_smooth";
 const PATH_SENS: &str = "/tmp/cmaim_sens";
@@ -23,7 +23,9 @@ const PATH_CANTED_ADS: &str = "/tmp/cmaim_canted_ads";
 const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
 const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 
-const DEFAULT_AIM_HEIGHT: f32 = 1.00;
+const AIM_PRESETS: [&str; 5] = ["HEAD", "NECK", "CHEST", "STOMACH", "LEGS"];
+const AIM_PRESET_KEYS: [&str; 5] = ["head", "neck", "chest", "stomach", "legs"];
+const DEFAULT_AIM_PRESET: u8 = 2;
 const DEFAULT_FOV: f32 = 25.0;
 const DEFAULT_SMOOTH: f32 = 0.25;
 const DEFAULT_SENS: f32 = 5.7;
@@ -33,7 +35,7 @@ const DEFAULT_OCCLUDED_COLOR: &str = "#FF1414";
 
 #[derive(Clone, Copy)]
 struct Settings {
-    aim_height: f32,
+    aim_preset: u8,
     fov: f32,
     smooth: f32,
     sens: f32,
@@ -47,7 +49,7 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            aim_height: DEFAULT_AIM_HEIGHT,
+            aim_preset: DEFAULT_AIM_PRESET,
             fov: DEFAULT_FOV,
             smooth: DEFAULT_SMOOTH,
             sens: DEFAULT_SENS,
@@ -128,7 +130,15 @@ fn load_settings() -> Settings {
     let vis = read_color(PATH_VISIBLE_COLOR, DEFAULT_VISIBLE_COLOR);
     let occ = read_color(PATH_OCCLUDED_COLOR, DEFAULT_OCCLUDED_COLOR);
     Settings {
-        aim_height: read_f32(PATH_AIM_HEIGHT, d.aim_height).clamp(0.2, 1.8),
+        aim_preset: fs::read_to_string(PATH_AIM_PRESET)
+            .ok()
+            .and_then(|t| {
+                AIM_PRESET_KEYS
+                    .iter()
+                    .position(|k| t.trim().eq_ignore_ascii_case(k))
+            })
+            .map(|i| i as u8)
+            .unwrap_or(d.aim_preset),
         fov: read_f32(PATH_FOV, d.fov).clamp(1.0, 180.0),
         smooth: read_f32(PATH_SMOOTH, d.smooth).clamp(0.0, 1.0),
         sens: read_f32(PATH_SENS, d.sens).clamp(0.05, 100.0),
@@ -141,7 +151,8 @@ fn load_settings() -> Settings {
 }
 
 fn save_aim_settings(s: &Settings) -> io::Result<()> {
-    write_f32(PATH_AIM_HEIGHT, s.aim_height)?;
+    let idx = (s.aim_preset as usize).min(AIM_PRESETS.len() - 1);
+    fs::write(PATH_AIM_PRESET, format!("{}\n", AIM_PRESET_KEYS[idx]))?;
     write_f32(PATH_FOV, s.fov)?;
     write_f32(PATH_SMOOTH, s.smooth)?;
     write_f32(PATH_SENS, s.sens)?;
@@ -168,8 +179,8 @@ fn print_settings() {
     let s = load_settings();
     println!("Current cmaim/chams settings (applied live):");
     println!(
-        "  Aim height    : {:.2} m above feet   [stomach~0.85, chest=1.00, upper chest=1.20, head~1.50]",
-        s.aim_height
+        "  Aim area      : {}   [HEAD / NECK / CHEST / STOMACH / LEGS - tracks live body bounds]",
+        AIM_PRESETS[(s.aim_preset as usize).min(AIM_PRESETS.len() - 1)]
     );
     println!("  Target FOV    : {:.1} deg", s.fov);
     println!(
@@ -200,7 +211,7 @@ fn print_settings() {
 
 fn parse_key(key: &str) -> Option<&'static str> {
     match key.to_ascii_lowercase().replace('_', "-").as_str() {
-        "aim-height" | "height" | "aim" => Some("aim-height"),
+        "aim-area" | "aim-preset" | "area" | "aim-height" | "height" | "aim" => Some("aim-area"),
         "fov" => Some("fov"),
         "smooth" | "smoothing" => Some("smooth"),
         "sens" | "sensitivity" => Some("sens"),
@@ -252,6 +263,17 @@ fn apply_cli_value(settings: &mut Settings, key: &str, raw: &str) -> Result<Stri
         save_colors(settings.visible_color, settings.occluded_color).map_err(|e| e.to_string())?;
         return Ok(format!("{key} set to {hex}"));
     }
+    if key == "aim-area" {
+        let low = raw.trim().to_ascii_lowercase();
+        let idx = AIM_PRESET_KEYS
+            .iter()
+            .position(|k| *k == low)
+            .ok_or_else(|| "aim-area must be head, neck, chest, stomach or legs".to_string())?;
+        settings.aim_preset = idx as u8;
+        fs::write(PATH_AIM_PRESET, format!("{}\n", AIM_PRESET_KEYS[idx]))
+            .map_err(|e| e.to_string())?;
+        return Ok(format!("Aim area set to {}", AIM_PRESETS[idx]));
+    }
     let value = raw
         .parse::<f32>()
         .map_err(|_| format!("invalid number '{raw}'"))?;
@@ -259,14 +281,6 @@ fn apply_cli_value(settings: &mut Settings, key: &str, raw: &str) -> Result<Stri
         return Err("value must be finite".into());
     }
     match key {
-        "aim-height" => {
-            if !(0.2..=1.8).contains(&value) {
-                return Err("aim height must be between 0.20 and 1.80 metres".into());
-            }
-            settings.aim_height = value;
-            write_f32(PATH_AIM_HEIGHT, value).map_err(|e| e.to_string())?;
-            Ok(format!("Aim height set to {:.2} m above feet", value))
-        }
         "fov" => {
             if !(1.0..=180.0).contains(&value) {
                 return Err("fov must be between 1 and 180 degrees".into());
@@ -328,7 +342,7 @@ fn interactive_tui() -> io::Result<()> {
     loop {
         println!("\n=== Combat Master Aimbot Settings ===");
         print_settings();
-        println!("  1) Aim height (chest/head/etc)");
+        println!("  1) Aim area (head/neck/chest/stomach/legs)");
         println!("  2) Target FOV");
         println!("  3) Smoothing");
         println!("  4) Sensitivity");
@@ -358,32 +372,28 @@ fn interactive_tui() -> io::Result<()> {
         let mut settings = load_settings();
         let result: Result<Option<String>, String> = match choice {
             "1" => {
-                println!("Aim presets: 0.85 stomach, 1.00 chest, 1.20 upper chest, 1.50 head");
-                print!("Preset (s/c/u/h) or height in metres [empty = cancel]: ");
+                println!("Aim presets: HEAD (H), NECK (N), CHEST (C), STOMACH (S), LEGS (L)");
+                print!("Preset [empty = cancel]: ");
                 io::stdout().flush()?;
                 let mut p = String::new();
                 if input.read_line(&mut p)? == 0 {
                     break;
                 }
                 let p = p.trim().to_ascii_lowercase();
-                let value = match p.as_str() {
+                let preset = match p.as_str() {
                     "" => None,
-                    "s" | "stomach" => Some(0.85),
-                    "c" | "chest" => Some(1.00),
-                    "u" | "upper" => Some(1.20),
-                    "h" | "head" => Some(1.50),
-                    other => match other.parse::<f32>() {
-                        Ok(v) => Some(v),
-                        Err(_) => {
-                            println!("Invalid input.");
-                            continue;
-                        }
-                    },
-                };
-                match value {
-                    Some(v) => {
-                        apply_cli_value(&mut settings, "aim-height", &v.to_string()).map(Some)
+                    "h" | "head" => Some("head"),
+                    "n" | "neck" => Some("neck"),
+                    "c" | "chest" => Some("chest"),
+                    "s" | "stomach" | "mid" | "waist" => Some("stomach"),
+                    "l" | "legs" | "leg" | "lower" => Some("legs"),
+                    _ => {
+                        println!("Invalid input.");
+                        continue;
                     }
+                };
+                match preset {
+                    Some(v) => apply_cli_value(&mut settings, "aim-area", v).map(Some),
                     None => Ok(None),
                 }
             }
@@ -467,7 +477,7 @@ fn usage() {
          \tcmaim-settings --reset              restore defaults\n\
          \tcmaim-settings --set <key> <value>  set one value\n\
          \tcmaim-settings <key> <value>        same as --set\n\
-         Keys: aim-height (0.20-1.80), fov (1-180), smooth (0-1), sens, ads-min (0-1),\n\
+         Keys: aim-area (head/neck/chest/stomach/legs), fov (1-180), smooth (0-1), sens, ads-min (0-1),\n\
          \tsilent (on/off), canted-ads (canted/regular), visible-color (#RRGGBB),
          \toccluded-color (#RRGGBB)"
     );
@@ -624,8 +634,8 @@ fn status_text() -> String {
         "not running"
     };
     format!(
-        "Game: {game}   |   cmaim: {cmaim}\nAim height: {:.2} m   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nSilent aim: {}   |   ADS mode: {}   |   CHAMS visible: {}   |   occluded: {}",
-        s.aim_height,
+        "Game: {game}   |   cmaim: {cmaim}\nAim area: {}   |   FOV: {:.1}   |   smooth: {:.2}   |   sens: {:.2}   |   ADS: {:.2}\nSilent aim: {}   |   ADS mode: {}   |   CHAMS visible: {}   |   occluded: {}",
+        AIM_PRESETS[(s.aim_preset as usize).min(AIM_PRESETS.len() - 1)],
         s.fov,
         s.smooth,
         s.sens,
@@ -695,7 +705,7 @@ extern "C" fn on_apply_aim(_btn: *mut GtkButton, data: *mut c_void) {
     unsafe {
         let ui = &*(data as *const Ui);
         let s = Settings {
-            aim_height: gtk_spin_button_get_value(ui.aim_height) as f32,
+            aim_preset: gtk_spin_button_get_value(ui.aim_height).round() as u8,
             fov: gtk_spin_button_get_value(ui.fov) as f32,
             smooth: gtk_spin_button_get_value(ui.smooth) as f32,
             sens: gtk_spin_button_get_value(ui.sens) as f32,
@@ -760,17 +770,20 @@ extern "C" fn on_close(_win: *mut GtkWindow, data: *mut c_void) -> c_int {
     0
 }
 
-extern "C" fn on_preset_085(_btn: *mut GtkButton, data: *mut c_void) {
-    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 0.85) }
+extern "C" fn on_preset_head(_btn: *mut GtkButton, data: *mut c_void) {
+    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 0.0) }
 }
-extern "C" fn on_preset_100(_btn: *mut GtkButton, data: *mut c_void) {
-    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 1.00) }
+extern "C" fn on_preset_neck(_btn: *mut GtkButton, data: *mut c_void) {
+    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 1.0) }
 }
-extern "C" fn on_preset_120(_btn: *mut GtkButton, data: *mut c_void) {
-    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 1.20) }
+extern "C" fn on_preset_chest(_btn: *mut GtkButton, data: *mut c_void) {
+    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 2.0) }
 }
-extern "C" fn on_preset_150(_btn: *mut GtkButton, data: *mut c_void) {
-    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 1.50) }
+extern "C" fn on_preset_stomach(_btn: *mut GtkButton, data: *mut c_void) {
+    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 3.0) }
+}
+extern "C" fn on_preset_legs(_btn: *mut GtkButton, data: *mut c_void) {
+    unsafe { gtk_spin_button_set_value((*(data as *const Ui)).aim_height, 4.0) }
 }
 
 fn run_gui() -> bool {
@@ -821,18 +834,19 @@ fn run_gui() -> bool {
 
         heading(main_box, "Aimbot");
         let s = load_settings();
-        let aim_height = spin_new(0.20, 1.80, 0.05, 2, s.aim_height as f64);
-        row(main_box, "Aim height above feet (m)", aim_height);
+        let aim_height = spin_new(0.0, 4.0, 1.0, 0, s.aim_preset as f64);
+        row(main_box, "Aim area (0 Head 1 Neck 2 Chest 3 Stomach 4 Legs)", aim_height);
         let presets = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         let preset_label = gtk_label_new(cstr("Presets:").as_ptr());
         gtk_label_set_xalign(preset_label, 0.0);
         gtk_widget_set_hexpand(preset_label, 1);
         gtk_box_append(presets, preset_label);
-        let p085 = gtk_button_new_with_label(cstr("Stomach .85").as_ptr());
-        let p100 = gtk_button_new_with_label(cstr("Chest 1.00").as_ptr());
-        let p120 = gtk_button_new_with_label(cstr("Upper 1.20").as_ptr());
-        let p150 = gtk_button_new_with_label(cstr("Head 1.50").as_ptr());
-        for b in [p085, p100, p120, p150] {
+        let p_head = gtk_button_new_with_label(cstr("Head").as_ptr());
+        let p_neck = gtk_button_new_with_label(cstr("Neck").as_ptr());
+        let p_chest = gtk_button_new_with_label(cstr("Chest").as_ptr());
+        let p_stomach = gtk_button_new_with_label(cstr("Stomach").as_ptr());
+        let p_legs = gtk_button_new_with_label(cstr("Legs").as_ptr());
+        for b in [p_head, p_neck, p_chest, p_stomach, p_legs] {
             gtk_box_append(presets, b);
         }
         gtk_box_append(main_box, presets);
@@ -925,27 +939,33 @@ fn run_gui() -> bool {
         );
         connect(quit, "clicked", on_quit as *const () as *const c_void, ui);
         connect(
-            p085,
+            p_head,
             "clicked",
-            on_preset_085 as *const () as *const c_void,
+            on_preset_head as *const () as *const c_void,
             ui,
         );
         connect(
-            p100,
+            p_neck,
             "clicked",
-            on_preset_100 as *const () as *const c_void,
+            on_preset_neck as *const () as *const c_void,
             ui,
         );
         connect(
-            p120,
+            p_chest,
             "clicked",
-            on_preset_120 as *const () as *const c_void,
+            on_preset_chest as *const () as *const c_void,
             ui,
         );
         connect(
-            p150,
+            p_stomach,
             "clicked",
-            on_preset_150 as *const () as *const c_void,
+            on_preset_stomach as *const () as *const c_void,
+            ui,
+        );
+        connect(
+            p_legs,
+            "clicked",
+            on_preset_legs as *const () as *const c_void,
             ui,
         );
         connect(
@@ -1037,8 +1057,8 @@ mod tests {
 
     #[test]
     fn parses_setting_keys() {
-        assert_eq!(parse_key("aim-height"), Some("aim-height"));
-        assert_eq!(parse_key("aim_height"), Some("aim-height"));
+        assert_eq!(parse_key("aim-area"), Some("aim-area"));
+        assert_eq!(parse_key("aim_height"), Some("aim-area"));
         assert_eq!(parse_key("FOV"), Some("fov"));
         assert_eq!(parse_key("ads_min"), Some("ads-min"));
         assert_eq!(parse_key("silent"), Some("silent"));
