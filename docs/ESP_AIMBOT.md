@@ -323,8 +323,14 @@ via IL2CPP (future work).
 - The external overlay depends on the injected `chams` helper to publish fresh
   camera and Transform positions; without it the fallback positions are stale and
   ESP/aim will drift.
-- Aim target uses Transform feet + constant chest height (1.00 m) rather than a
-  bone/hitbox component; chest offsets may vary slightly by stance/crouch.
+- Aim target uses Transform feet + a constant anatomical height per preset
+  (`chest` 1.00 m) rather than a bone/hitbox component. The `PlayerRoot`
+  `_bodyHitbox` / `_headHitbox` fields were probed and are **static local-space
+  `BoltHitbox` templates** (head center y = 1.38, body y = 0.69, identical for
+  every player), not live world positions — see `docs/FINDINGS.md`. The preset
+  heights fall inside those boxes (chest 1.00 m vs body centre 0.69 m / top
+  1.38 m; head 1.50 m vs head space 0.63–2.13 m), and rendered-bounds posture
+  scaling is what adapts to crouch/prone.
 - Radar is a top-down 2D view (no elevation), so enemies above/below the player
   share the same XZ direction; the range is 60 m and enemies beyond that clamp to
   the rim.

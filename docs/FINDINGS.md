@@ -99,6 +99,9 @@ Matches observed with 10 players (`AllPlayers._size == 10`).
 | offset | field | notes |
 |---:|---|---|
 | 0x48 | `_cameraController` | local `CameraController*` |
+| 0x50 | `_bodyHitbox` | `Photon.Bolt.LagCompensation.BoltHitbox` (bolt.dll); static local-space descriptor, see below |
+| 0x58 | `_headHitbox` | `Photon.Bolt.LagCompensation.BoltHitbox` (bolt.dll); static local-space descriptor, see below |
+| 0x90 | `_boltHitboxBody` | `Photon.Bolt.LagCompensation.BoltHitboxBody`; `_hitboxes` (`BoltHitbox[]` @0x30) holds the same two objects |
 | 0xB0 | `_playerMovement` | `PlayerMovement*` |
 | 0xB8 | `_playerHealth` | `PlayerHealth*` |
 | 0xC8 | `_playerAI` | `PlayerAI*` |
@@ -195,6 +198,35 @@ view angles are only reliable for the local player in this build.
 | 0x98 | `<DistanceToGround>k__BackingField` | f32 |
 | 0x9C–0xA3 | `_isCrouch`, `_isClimbing`, `_isZipLineMoving`, `_isSliding`, `_isInAir`, `_isParachute`, `_isFalling`, `_isOnTrain` | bool |
 | 0x278 | `<IsInitialized>k__BackingField` | bool |
+
+### Lag-compensation hitboxes (`_bodyHitbox` / `_headHitbox`)
+
+`PlayerRoot + 0x50` (`_bodyHitbox`) and `+ 0x58` (`_headHitbox`) point to
+`Photon.Bolt.LagCompensation.BoltHitbox` objects (`bolt.dll`), also reachable
+through `_boltHitboxBody._hitboxes` (`BoltHitbox[]`). Their fields are the
+local-space collision templates Bolt uses for lag-compensated hit detection:
+
+| offset | field | kind | observed value |
+|---:|---|---|---|
+| 0x20 | `_shape` | enum | `1` (head), `0` (body) |
+| 0x24 | `_type` | enum | `3` (head), `2` (body) |
+| 0x28 | `_center` | `Vector3` | head `(0, 1.38, 0)`, body `(0, 0.69, 0)` |
+| 0x34 | `_boxSize` | `Vector3` | head `(0.5, 1.5, 0.5)`, body `(0.5, 1.38, 0.5)` |
+| 0x40 | `_sphereRadius` | f32 | `0.25` (head), `2.5` (body) |
+
+The values are **identical across players** and were byte-identical between two
+probes a couple of minutes apart (while the match was live): they are static
+local-space descriptors relative to the `PlayerRoot` origin, not world
+positions. For a world-space
+point the offsets are added to the player's `PlayerRoot` Transform position.
+The head box spans y `0.63..2.13` and the body box `0.0..1.38` above the root;
+the ESP/aim constants (`EYE_HEIGHT` 1.54, chest 1.00) fall inside those boxes,
+though they are not derived from them (head box centre is 1.38, 0.16 m below
+`EYE_HEIGHT`).
+
+Because the descriptors are static, they do not add stance or bone information
+to the external aim code; the rendered-bounds posture scaling from `chams`
+remains the only live signal. No code change was made for these fields.
 
 ## Validation log (live, 2026-12-29)
 
