@@ -98,6 +98,24 @@ pub fn select_target_locked(
     }
 }
 
+/// Rank alive non-local candidates inside `fov_deg` by angle to the crosshair
+/// (closest first). Used by the in-game aim debug HUD to show current/next target.
+pub fn rank_targets(
+    cam: &Camera,
+    candidates: &[AimCandidate],
+    fov_deg: f32,
+) -> Vec<(usize, f32)> {
+    let mut ranked: Vec<(usize, f32)> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_local && c.alive)
+        .map(|(i, c)| (i, cam.angle_deg(c.aim)))
+        .filter(|(_, ang)| *ang <= fov_deg)
+        .collect();
+    ranked.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    ranked
+}
+
 fn wrap_deg(d: f32) -> f32 {
     let mut x = d % 360.0;
     if x > 180.0 {
@@ -325,5 +343,42 @@ mod tests {
         assert!(dx > 0 && dy < 0);
         let (dx0, dy0) = mouse_delta(&c, target, 0.0, 5.7);
         assert_eq!((dx0, dy0), (0, 0));
+    }
+
+    #[test]
+    fn rank_targets_sorts_and_filters() {
+        let c = cam(0.0);
+        let cands = [
+            AimCandidate {
+                id: 1,
+                aim: Vec3::new(4.0, 0.0, 10.0),
+                alive: true,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 2,
+                aim: Vec3::new(0.5, 0.0, 10.0),
+                alive: true,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 3,
+                aim: Vec3::new(0.0, 0.0, 10.0),
+                alive: false,
+                is_local: false,
+            },
+            AimCandidate {
+                id: 4,
+                aim: Vec3::new(0.0, 0.0, 10.0),
+                alive: true,
+                is_local: true,
+            },
+        ];
+        let ranked = rank_targets(&c, &cands, 25.0);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, 1);
+        assert_eq!(ranked[1].0, 0);
+        assert!(ranked[0].1 < ranked[1].1);
+        assert!(rank_targets(&c, &cands, 2.0).is_empty());
     }
 }

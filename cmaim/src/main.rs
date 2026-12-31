@@ -53,6 +53,9 @@ const COL_ENEMY: u32 = 0xFF4040;
 const COL_TEAM: u32 = 0x40A0FF;
 const COL_HEALTH: u32 = 0x40FF40;
 const COL_HEAD: u32 = 0xFFFF40;
+const COL_AIM_DOT: u32 = 0xFFFF40;
+const COL_AIM_TARGET: u32 = 0x00FFD0;
+const COL_AIM_NEXT: u32 = 0xFF9000;
 
 const SILENT_FLAG_PATH: &str = "/tmp/cmaim_silent";
 const SILENT_TARGET_PATH: &str = "/tmp/cm_silent_target.txt";
@@ -119,6 +122,65 @@ fn edge(now: bool, prev: &mut bool) -> bool {
     let pressed = now && !*prev;
     *prev = now;
     pressed
+}
+
+#[derive(Clone)]
+struct TargetDebug {
+    root: u64,
+    aim: Vec3,
+    angle: f32,
+    dist: f32,
+}
+
+#[derive(Clone, Default)]
+struct AimDebug {
+    silent: bool,
+    engaged: bool,
+    ads_held: bool,
+    trigger_held: bool,
+    fire_held: bool,
+    locked: Option<u64>,
+    target: Option<TargetDebug>,
+    next: Option<TargetDebug>,
+    shot_dir: Option<Vec3>,
+    mouse_delta: (i32, i32),
+    fov: f32,
+}
+
+fn target_debug(cam: &Camera, t: &PlayerTarget) -> TargetDebug {
+    let rel = t.aim.minus(cam.pos);
+    TargetDebug {
+        root: t.root,
+        aim: t.aim,
+        angle: cam.angle_deg(t.aim),
+        dist: rel.length(),
+    }
+}
+
+fn build_candidates(targets: &[PlayerTarget]) -> Vec<aim::AimCandidate> {
+    targets
+        .iter()
+        .map(|t| aim::AimCandidate {
+            id: t.root,
+            aim: t.aim,
+            alive: t.hp > 0,
+            is_local: t.is_local,
+        })
+        .collect()
+}
+
+/// Fill preview info (best/next candidate) when the aimbot is not running.
+fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug) {
+    let fov = read_f32("/tmp/cmaim_fov", 25.0);
+    let candidates = build_candidates(targets);
+    let ranked = aim::rank_targets(cam, &candidates, fov);
+    debug.fov = fov;
+    debug.engaged = false;
+    debug.target = None;
+    debug.locked = None;
+    debug.shot_dir = None;
+    debug.mouse_delta = (0, 0);
+    debug.next = ranked.first().map(|&(i, _)| target_debug(cam, &targets[i]));
 }
 
 type PlayerPositions = std::collections::HashMap<u64, Vec3>;
@@ -256,16 +318,18 @@ fn read_silent_flag(path: &str) -> bool {
     }
 }
 
-fn write_silent_target(cam: &Camera, target: Vec3) {
+fn write_silent_target(cam: &Camera, target: Vec3) -> Option<Vec3> {
     let rel = target.minus(cam.pos);
     let len = rel.length();
     if !len.is_finite() || len < 1e-4 {
-        return;
+        return None;
     }
-    let body = format!("{:.6} {:.6} {:.6}\n", rel.x / len, rel.y / len, rel.z / len);
+    let dir = Vec3::new(rel.x / len, rel.y / len, rel.z / len);
+    let body = format!("{:.6} {:.6} {:.6}\n", dir.x, dir.y, dir.z);
     if fs::write(SILENT_TARGET_TMP, body).is_ok() {
         let _ = fs::rename(SILENT_TARGET_TMP, SILENT_TARGET_PATH);
     }
+    Some(dir)
 }
 
 fn clear_silent_target() {
@@ -514,7 +578,14 @@ impl LiveGame {
     }
 }
 
-fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTarget]) {
+fn draw_esp(
+    overlay: &mut cmoverlay::Overlay,
+    cam: &Camera,
+    targets: &[PlayerTarget],
+    debug: &AimDebug,
+) {
+    let target_root = debug.target.as_ref().map(|d| d.root);
+    let next_root = debug.next.as_ref().map(|d| d.root);
     for t in targets {
         if t.is_local || t.hp <= 0 {
             continue;
@@ -528,6 +599,7 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
         let w = (h * 0.45).max(4.0);
         let x = head_p.x - w * 0.5;
         let y = head_p.y.min(feet_p.y);
+        let aim_p = cam.project(t.aim);
         unsafe {
             overlay.draw_rect(
                 x as i32,
@@ -554,6 +626,22 @@ fn draw_esp(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerTar
                 COL_HEAD,
                 true,
             );
+            // Exact aim point dot (chest / configured aim height).
+            if let Some(ap) = aim_p {
+                let px = ap.x.round() as i32;
+                let py = ap.y.round() as i32;
+                if Some(t.root) == target_root {
+                    overlay.draw_rect(px - 2, py - 2, 5, 5, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px - 11, py, 7, 1, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px + 5, py, 7, 1, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px, py - 11, 1, 7, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px, py + 5, 1, 7, COL_AIM_TARGET, true);
+                } else if Some(t.root) == next_root {
+                    overlay.draw_rect(px - 2, py - 2, 5, 5, COL_AIM_NEXT, true);
+                } else {
+                    overlay.draw_rect(px - 1, py - 1, 3, 3, COL_AIM_DOT, true);
+                }
+            }
         }
     }
 }
@@ -610,6 +698,7 @@ fn draw_radar(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerT
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn aim_step(
     cam: &Camera,
     targets: &[PlayerTarget],
@@ -618,6 +707,7 @@ fn aim_step(
     trigger_held: bool,
     fire_held: bool,
     silent: bool,
+    debug: &mut AimDebug,
 ) -> Option<(u64, i32, i32)> {
     let local = targets.iter().find(|t| t.is_local);
     let local_ads = local.map(|t| t.ads).unwrap_or(0.0);
@@ -625,23 +715,27 @@ fn aim_step(
     let canted = local.map(|t| t.want_canted_ads).unwrap_or(false);
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
     let ads_engaged = aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted);
+    let fov = read_f32("/tmp/cmaim_fov", 25.0);
+    let candidates = build_candidates(targets);
+    let ranked = aim::rank_targets(cam, &candidates, fov);
+    debug.silent = silent;
+    debug.trigger_held = trigger_held;
+    debug.fire_held = fire_held;
+    debug.ads_held = ads_engaged;
+    debug.fov = fov;
+    debug.engaged = false;
+    debug.locked = None;
+    debug.target = None;
+    debug.shot_dir = None;
+    debug.mouse_delta = (0, 0);
+    debug.next = ranked.first().map(|&(i, _)| target_debug(cam, &targets[i]));
     if !(ads_engaged || (silent && fire_held)) {
         *locked = None;
         clear_silent_target();
         return None;
     }
-    let fov = read_f32("/tmp/cmaim_fov", 25.0);
     let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
     let sens = read_f32("/tmp/cmaim_sens", 5.7).max(0.05);
-    let candidates: Vec<aim::AimCandidate> = targets
-        .iter()
-        .map(|t| aim::AimCandidate {
-            id: t.root,
-            aim: t.aim,
-            alive: t.hp > 0,
-            is_local: t.is_local,
-        })
-        .collect();
     let Some(idx) =
         aim::select_target_locked(cam, &candidates, fov, *locked, aim::SWITCH_MARGIN_DEG)
     else {
@@ -650,12 +744,20 @@ fn aim_step(
         return None;
     };
     *locked = Some(candidates[idx].id);
+    debug.engaged = true;
+    debug.locked = *locked;
+    debug.target = Some(target_debug(cam, &targets[idx]));
+    debug.next = ranked
+        .iter()
+        .find(|(i, _)| *i != idx)
+        .map(|&(i, _)| target_debug(cam, &targets[i]));
     if silent {
-        write_silent_target(cam, targets[idx].aim);
+        debug.shot_dir = write_silent_target(cam, targets[idx].aim);
         return Some((targets[idx].root, 0, 0));
     }
     clear_silent_target();
     let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
+    debug.mouse_delta = (dx, dy);
     if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
             unsafe {
@@ -664,6 +766,94 @@ fn aim_step(
         }
     }
     Some((targets[idx].root, dx, dy))
+}
+
+const DEBUG_W: i32 = 640;
+const DEBUG_H: i32 = 150;
+
+fn short_root(root: u64) -> String {
+    format!("#{:08X}", (root & 0xFFFF_FFFF) as u32)
+}
+
+fn debug_lines(dbg: &AimDebug) -> Vec<(String, u32)> {
+    let mode = if dbg.silent { "SILENT:ON" } else { "SILENT:OFF" };
+    let state = if dbg.engaged {
+        "ENGAGED"
+    } else if dbg.ads_held {
+        "NO TARGET"
+    } else {
+        "IDLE"
+    };
+    let target = match &dbg.target {
+        Some(t) => format!(
+            "TARGET {}  ANG {:>4.1}  DIST {:>4.1}M",
+            short_root(t.root),
+            t.angle,
+            t.dist
+        ),
+        None => "TARGET  NONE".to_string(),
+    };
+    let next = match &dbg.next {
+        Some(t) => format!(
+            "NEXT   {}  ANG {:>4.1}  DIST {:>4.1}M",
+            short_root(t.root),
+            t.angle,
+            t.dist
+        ),
+        None => "NEXT    NONE IN FOV".to_string(),
+    };
+    let aim = match dbg.target.as_ref().or(dbg.next.as_ref()) {
+        Some(t) => format!(
+            "AIM PT  X {:>6.2}  Y {:>5.2}  Z {:>6.2}",
+            t.aim.x, t.aim.y, t.aim.z
+        ),
+        None => "AIM PT  --".to_string(),
+    };
+    let shot = if let Some(dir) = dbg.shot_dir {
+        format!(
+            "SILENT SHOT DIR  {:+.3} {:+.3} {:+.3}",
+            dir.x, dir.y, dir.z
+        )
+    } else if dbg.mouse_delta != (0, 0) {
+        format!(
+            "MOUSE AIM DELTA  DX {}  DY {}",
+            dbg.mouse_delta.0, dbg.mouse_delta.1
+        )
+    } else {
+        "SHOT DIR  --".to_string()
+    };
+    vec![
+        (format!("{mode}  {state}  FOV {:.0}", dbg.fov), 0x9CFF57),
+        (target, COL_AIM_TARGET),
+        (next, COL_AIM_NEXT),
+        (aim, 0xE8F5E9),
+        (shot, 0xFFD54F),
+    ]
+}
+
+unsafe fn render_debug_surface(
+    overlay: &cmoverlay::Overlay,
+    surface: &cmoverlay::Surface,
+    lines: &[(String, u32)],
+) {
+    let dpy = overlay.display;
+    surface.clear(dpy);
+    surface.fill_alpha(dpy, 0, 0, DEBUG_W, DEBUG_H, 0x050A08, 0.80);
+    surface.fill_alpha(dpy, 0, 0, DEBUG_W, 1, 0x39FF6A, 0.9);
+    surface.fill_alpha(dpy, 0, DEBUG_H - 1, DEBUG_W, 1, 0x39FF6A, 0.9);
+    surface.fill_alpha(dpy, 0, 0, 1, DEBUG_H, 0x39FF6A, 0.9);
+    surface.fill_alpha(dpy, DEBUG_W - 1, 0, 1, DEBUG_H, 0x39FF6A, 0.9);
+    for (i, (text, color)) in lines.iter().enumerate() {
+        surface.text(
+            dpy,
+            12,
+            10 + i as i32 * 26,
+            2,
+            text,
+            *color,
+            1.0,
+        );
+    }
 }
 
 fn main() {
@@ -737,6 +927,8 @@ fn main() {
     }
     let mut menu_cache_key = String::new();
     let mut menu_input = MenuInputState::default();
+    let debug_surface = unsafe { overlay.create_surface(DEBUG_W, DEBUG_H) };
+    let mut debug_cache_key = String::new();
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
     loop {
@@ -833,11 +1025,60 @@ fn main() {
                 menu.handle(menu::Action::Back);
             }
         }
+        let want_fire = local.map(|p| p.want_fire).unwrap_or(false);
+        let trigger_held = pad_trigger || mouse_trigger;
+        let fire_held = pad_fire || mouse_fire || want_fire;
+        let silent = read_silent_flag(SILENT_FLAG_PATH);
+        let aim_enabled = local_alive
+            && cam_valid
+            && !menu.open
+            && !exists("/tmp/cmaim_aim_off");
+        let mut aim_debug = AimDebug {
+            silent,
+            trigger_held,
+            fire_held,
+            ..Default::default()
+        };
+        let mut aim_dbg: Option<(u64, i32, i32)> = None;
+        if aim_enabled && (input.is_some() || silent) {
+            aim_dbg = aim_step(
+                &cam,
+                &players,
+                &mut input,
+                &mut aim_lock,
+                trigger_held,
+                fire_held,
+                silent,
+                &mut aim_debug,
+            );
+        } else {
+            aim_lock = None;
+            clear_silent_target();
+            fill_aim_preview(&cam, &players, &mut aim_debug);
+        }
+        let show_debug = menu::aim_debug_enabled();
+        let dbg_lines = debug_lines(&aim_debug);
+        let dbg_key = dbg_lines
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("|");
         unsafe {
             overlay.clear();
             if local_alive && cam_valid {
-                draw_esp(&mut overlay, &cam, &players);
+                draw_esp(&mut overlay, &cam, &players, &aim_debug);
                 draw_radar(&mut overlay, &cam, &players);
+            }
+            if show_debug && local_alive && cam_valid {
+                if let Some(surf) = debug_surface.as_ref() {
+                    if frame % 4 == 0 && dbg_key != debug_cache_key {
+                        render_debug_surface(&overlay, surf, &dbg_lines);
+                        debug_cache_key = dbg_key;
+                    }
+                    let dx = 20;
+                    let dy = (overlay.height - DEBUG_H - 20).max(0);
+                    overlay.composite_surface(surf, dx, dy);
+                }
             }
             if menu.open {
                 if let Some(surf) = menu_surface.as_ref() {
@@ -852,29 +1093,6 @@ fn main() {
                 }
             }
             overlay.flush();
-        }
-        let want_fire = local.map(|p| p.want_fire).unwrap_or(false);
-        let trigger_held = pad_trigger || mouse_trigger;
-        let fire_held = pad_fire || mouse_fire || want_fire;
-        let silent = read_silent_flag(SILENT_FLAG_PATH);
-        let aim_enabled = local_alive
-            && cam_valid
-            && !menu.open
-            && !exists("/tmp/cmaim_aim_off");
-        let mut aim_dbg: Option<(u64, i32, i32)> = None;
-        if aim_enabled && (input.is_some() || silent) {
-            aim_dbg = aim_step(
-                &cam,
-                &players,
-                &mut input,
-                &mut aim_lock,
-                trigger_held,
-                fire_held,
-                silent,
-            );
-        } else {
-            aim_lock = None;
-            clear_silent_target();
         }
         let debug_state = exists("/tmp/cmaim_state_on");
         if debug_state && frame % 3 == 0 {

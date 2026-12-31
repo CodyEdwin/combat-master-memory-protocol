@@ -18,6 +18,7 @@ pub const PATH_CANTED_ADS: &str = "/tmp/cmaim_canted_ads";
 pub const PATH_VISIBLE_COLOR: &str = "/tmp/cmchams_visible_color";
 pub const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 pub const PATH_AIM_OFF: &str = "/tmp/cmaim_aim_off";
+pub const PATH_AIM_DEBUG: &str = "/tmp/cmaim_aim_debug";
 
 pub const DEFAULT_AIM_HEIGHT: f32 = 1.00;
 pub const DEFAULT_FOV: f32 = 25.0;
@@ -185,6 +186,7 @@ pub struct Menu {
     pub selected_sub: usize,
     pub settings: Settings,
     pub aim_on: bool,
+    pub aim_debug_on: bool,
 }
 
 impl Default for Menu {
@@ -196,6 +198,7 @@ impl Default for Menu {
             selected_sub: 0,
             settings: Settings::default(),
             aim_on: true,
+            aim_debug_on: true,
         }
     }
 }
@@ -210,6 +213,7 @@ impl Menu {
     pub fn reload(&mut self) {
         self.settings = Settings::load();
         self.aim_on = fs::metadata(PATH_AIM_OFF).is_err();
+        self.aim_debug_on = read_toggle(PATH_AIM_DEBUG, true);
     }
 
     fn row_count(&self) -> usize {
@@ -217,7 +221,7 @@ impl Menu {
             Page::Main => 3,
             Page::Aimbot => 7,
             Page::Chams => 2,
-            Page::System => 3,
+            Page::System => 4,
         }
     }
 
@@ -289,6 +293,10 @@ impl Menu {
                 Row {
                     label: "AIMBOT ENABLED",
                     value: if self.aim_on { "ON" } else { "OFF" }.into(),
+                },
+                Row {
+                    label: "AIM DEBUG HUD",
+                    value: if self.aim_debug_on { "ON" } else { "OFF" }.into(),
                 },
                 Row {
                     label: "RESET DEFAULTS",
@@ -397,9 +405,13 @@ impl Menu {
                     }
                 }
                 1 => {
-                    self.settings.reset_to_defaults();
+                    self.aim_debug_on = !self.aim_debug_on;
+                    write_toggle(PATH_AIM_DEBUG, self.aim_debug_on);
                 }
                 2 => {
+                    self.settings.reset_to_defaults();
+                }
+                3 => {
                     self.open = false;
                 }
                 _ => {}
@@ -441,7 +453,7 @@ impl Menu {
 
     pub fn cache_key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.open as u8,
             self.page as u8,
             self.selected(),
@@ -455,9 +467,15 @@ impl Menu {
             self.settings.visible_color,
             self.settings.occluded_color,
             self.aim_on as u8,
+            self.aim_debug_on as u8,
             ""
         )
     }
+}
+
+/// Whether the aim/silent-aim debug HUD is enabled (default ON when file absent).
+pub fn aim_debug_enabled() -> bool {
+    read_toggle(PATH_AIM_DEBUG, true)
 }
 
 pub const MENU_W: i32 = 680;

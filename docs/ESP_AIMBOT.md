@@ -84,6 +84,8 @@ overlay (no external window, no game input grab):
   and occluded color palette cycles), `SYSTEM` (aimbot enabled, reset defaults,
   close menu). Every change is written live to the same `/tmp` control files
   used by the GUI/CLI, so both menus stay in sync on next reload.
+- **SYSTEM** also has an **AIM DEBUG HUD** toggle (`/tmp/cmaim_aim_debug`,
+  default ON; menu or `echo 0 >/tmp/cmaim_aim_debug` to hide).
 - **Rendering:** the panel is drawn into a cached offscreen 32-bit ARGB
   XRender pixmap/surface (custom 5x7 bitmap font) and composited onto the
   overlay with one `XRenderComposite` call per frame; the aimbot/silent target
@@ -93,6 +95,32 @@ overlay (no external window, no game input grab):
   highlight, border and translucent panel; closing returned to gameplay with
   ESP/radar intact. Unit tests cover navigation/enter/back, value clamping and
   color cycling.
+
+## Aim / silent-aim debug overlay
+
+Every alive enemy red box now gets a dot at its exact aim point (the configured
+aim height, chest `1.00 m` by default). The currently selected aimbot target
+gets a cyan dot + crosshair arms, and the next-closest candidate in the FOV
+gets an orange dot. A bottom-left debug HUD (toggle in menu **SYSTEM → AIM
+DEBUG HUD**, default ON) shows live silent-aim state:
+
+```
+SILENT:ON  ENGAGED  FOV 25
+TARGET #1974D000  ANG  6.0  DIST 29.1M
+NEXT   #EF7887E0  ANG 20.7  DIST 35.1M
+AIM PT  X  13.46  Y  1.61  Z  -4.32
+SILENT SHOT DIR  +0.986 -0.128 +0.107
+```
+
+`ENGAGED` means the current ADS/fire gate selected `TARGET` (lock hysteresis
+included); `TARGET NONE` is shown when idle, while `NEXT` always previews the
+closest candidate inside FOV. `SILENT SHOT DIR` is the exact normalized
+camera→target vector written to `/tmp/cm_silent_target.txt` (replaced by
+`MOUSE AIM DELTA DX/DY` when silent aim is off). Live-validated on PID 39149
+with screenshots: idle HUD showed `TARGET NONE` + `NEXT #10907A8D ANG 15.2`,
+then holding right mouse switched to `SILENT:ON ENGAGED TARGET #1974D000 ANG
+6.0`, cyan crosshair on the target's chest, orange dot on the next candidate,
+and `SILENT SHOT DIR +0.986 -0.128 +0.107`.
 
 ## Silent aim
 
@@ -148,6 +176,7 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
 | `/tmp/cmaim_silent` | `1`/`on` = silent aim (bullet redirect, view still), `0`/off = normal view aimbot (default ON when file absent) |
 | `/tmp/cmaim_canted_ads` | `1`/on = Canted ADS (gun sideways) via `OnAdsInput` swap, `0`/off = regular ADS |
+| `/tmp/cmaim_aim_debug` | `1`/on = aim/silent-aim debug dots + HUD (default ON when absent), `0`/off = hide |
 | `/tmp/cm_silent_target.txt` | written by cmaim: normalized shot direction for the chams silent-aim hook |
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
 | `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |
