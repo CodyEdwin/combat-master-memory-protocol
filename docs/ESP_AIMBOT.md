@@ -404,6 +404,6 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   with ADS shots (view stayed still, shots redirected). Hip-fire fire input
   (Xbox right trigger `ABS_RZ` / left mouse / `PlayerAutoFire._isWantFire`) is
   included in the silent-aim gate.
-- **Tests:** `make test` passes 7 cmread + 12 chams + 6 overlay + 22 cmaim
-  + 2 cmaim-settings tests (49 total); `make lint` and `make build` pass on the
+- **Tests:** `make test` passes 7 cmread + 13 chams + 6 overlay + 22 cmaim
+  + 2 cmaim-settings tests (50 total); `make lint` and `make build` pass on the
   final workspace.

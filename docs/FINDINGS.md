@@ -226,7 +226,10 @@ though they are not derived from them (head box centre is 1.38, 0.16 m below
 
 Because the descriptors are static, they do not add stance or bone information
 to the external aim code; the rendered-bounds posture scaling from `chams`
-remains the only live signal. No code change was made for these fields.
+remains the only live signal. `chams` reads the templates once per run
+(`probe_hitbox_geometry`) and logs `hitbox templates: body center_y=... |
+head center_y=...` with the vertical spans above, so the numbers can be
+re-checked against any game build; the log is informational only.
 
 ## Validation log (live, 2026-12-29)
 

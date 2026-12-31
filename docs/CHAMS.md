@@ -34,8 +34,9 @@ chams/src/log.rs        minimal append-only file logger
 
 `cargo test` covers the pure parts: API table verification, slot coverage, managed
 string decoding, actor-layer filtering, health/dead classification, bounds sample
-points, visibility debounce, visibility→material choice, mesh colour parsing and the
-wireframe topology constant + triangle→line index expansion.
+points, visibility debounce, visibility→material choice, mesh colour parsing, the
+wireframe topology constant + triangle→line index expansion, and the BoltHitbox
+template vertical spans (head `0.63..2.13`, body `0.0..1.38` above the root).
 
 ## How it works
 
@@ -281,7 +282,7 @@ silent-aim hook (see `docs/ESP_AIMBOT.md`) on first resolve.
 
 ```sh
 make build      # cargo build --release in repo root, chams/, overlay/ and cmaim/
-make test       # cargo test in repo root (7 cmread), chams/ (12 chams), overlay/ (6) and cmaim/ (24)
+make test       # cargo test in repo root (7 cmread), chams/ (13 chams), overlay/ (6) and cmaim/ (24)
 make lint       # cargo clippy --all-targets -- -D warnings in all four crates
 ```
 

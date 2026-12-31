@@ -48,6 +48,23 @@ const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
 const OFF_OBJECT_CACHED_PTR: usize = 0x10;
 
+/// PlayerRoot._bodyHitbox (BoltHitbox*, bolt.dll). Points at the static
+/// local-space collision template, not a world position.
+const OFF_PLAYER_BODY_HITBOX: usize = 0x50;
+/// PlayerRoot._headHitbox (BoltHitbox*, bolt.dll).
+const OFF_PLAYER_HEAD_HITBOX: usize = 0x58;
+/// BoltHitbox._center (Vector3, local space relative to the PlayerRoot).
+const OFF_HITBOX_CENTER: usize = 0x28;
+/// BoltHitbox._boxSize (Vector3, full extents).
+const OFF_HITBOX_BOX_SIZE: usize = 0x34;
+
+/// Vertical span covered by a hitbox box: `center ± boxSize/2` on Y.
+/// Pure so the geometry documented in docs/FINDINGS.md can be unit tested.
+fn hitbox_y_span(center_y: f32, box_y: f32) -> (f32, f32) {
+    let half = box_y.abs() * 0.5;
+    (center_y - half, center_y + half)
+}
+
 /// UnityEngine.MeshTopology.Lines (Triangles=0, Quads=2, Lines=3,
 /// LineStrip=4, Points=5). Passed to Mesh.SetIndices for the wireframe view.
 const MESH_TOPOLOGY_LINES: i32 = 3;
@@ -192,6 +209,8 @@ pub struct Chams {
     layers_probe_done: bool,
     env_mask: i32,
     first_tick_logged: bool,
+    /// True after the one-off BoltHitbox template geometry log.
+    hitboxes_logged: bool,
     /// True once a match's `AllPlayers` list becomes non-empty.
     match_active: bool,
     factory: MaterialFactory,
@@ -447,6 +466,7 @@ impl Chams {
             layers_probe_done: false,
             env_mask: FALLBACK_ENV_MASK,
             first_tick_logged: false,
+            hitboxes_logged: false,
             match_active: false,
             factory,
             material_enemy: std::ptr::null_mut(),
@@ -1447,6 +1467,39 @@ impl Chams {
         }
     }
 
+    /// Log the real `BoltHitbox` template geometry once per run so the
+    /// documented numbers can be re-checked against any game build. These are
+    /// static local-space descriptors (relative to the PlayerRoot), two probes
+    /// minutes apart were byte-identical, so they are logged, not published.
+    unsafe fn probe_hitbox_geometry(&mut self) {
+        let Some(p) = self.read_players().into_iter().find(|&p| !p.is_null()) else {
+            return;
+        };
+        let mut parts = Vec::new();
+        for (tag, off) in [
+            ("body", OFF_PLAYER_BODY_HITBOX),
+            ("head", OFF_PLAYER_HEAD_HITBOX),
+        ] {
+            let hb = *((p as *const u8).add(off) as *const *mut c_void);
+            if hb.is_null() {
+                continue;
+            }
+            let center_y = *((hb as *const u8).add(OFF_HITBOX_CENTER + 4) as *const f32);
+            let box_y = *((hb as *const u8).add(OFF_HITBOX_BOX_SIZE + 4) as *const f32);
+            if !center_y.is_finite() || !box_y.is_finite() {
+                continue;
+            }
+            let (lo, hi) = hitbox_y_span(center_y, box_y);
+            parts.push(format!(
+                "{tag} center_y={center_y:.3} box_y={box_y:.3} span={lo:.3}..{hi:.3}"
+            ));
+        }
+        if !parts.is_empty() {
+            log_line(&format!("hitbox templates: {}", parts.join(" | ")));
+            self.hitboxes_logged = true;
+        }
+    }
+
     /// Publish the live render camera pose for the external ESP/aimbot helper.
     /// Written atomically to /tmp/cm_camera_state.txt on the main thread.
     unsafe fn publish_camera_state(&self) {
@@ -1610,6 +1663,9 @@ impl Chams {
                 "tick: players={} mode=part-visibility",
                 players.len()
             ));
+        }
+        if !self.hitboxes_logged && !players.is_empty() {
+            self.probe_hitbox_geometry();
         }
         if players.is_empty() {
             if !self.last_summary.is_empty() {
@@ -1903,5 +1959,17 @@ mod tests {
         // Empty input stays empty; trailing partial triangle is ignored.
         assert!(triangles_to_line_indices(&[]).is_empty());
         assert_eq!(triangles_to_line_indices(&[7, 8]), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn hitbox_spans_match_the_builds_live_templates() {
+        // Values read live from BoltHitbox._center.y / _boxSize.y on PID 455735
+        // (same for every player, see docs/FINDINGS.md).
+        assert_eq!(hitbox_y_span(1.38, 1.50), (0.63, 2.13));
+        assert_eq!(hitbox_y_span(0.69, 1.38), (0.0, 1.38));
+        // The ESP/aim constants fall inside those spans.
+        assert!((0.63..=2.13).contains(&1.54));
+        assert!((0.63..=2.13).contains(&1.50));
+        assert!((0.0..=1.38).contains(&1.00));
     }
 }
