@@ -626,20 +626,39 @@ fn draw_esp(
                 COL_HEAD,
                 true,
             );
-            // Exact aim point dot (chest / configured aim height).
+            // Exact aim point marker (chest / configured aim height).
             if let Some(ap) = aim_p {
                 let px = ap.x.round() as i32;
                 let py = ap.y.round() as i32;
                 if Some(t.root) == target_root {
+                    draw_corner_brackets(
+                        overlay,
+                        x as i32 - 3,
+                        y as i32 - 3,
+                        w as i32 + 6,
+                        h as i32 + 6,
+                        COL_AIM_TARGET,
+                    );
+                    draw_ring(overlay, px, py, 14, COL_AIM_TARGET);
                     overlay.draw_rect(px - 2, py - 2, 5, 5, COL_AIM_TARGET, true);
-                    overlay.draw_rect(px - 11, py, 7, 1, COL_AIM_TARGET, true);
-                    overlay.draw_rect(px + 5, py, 7, 1, COL_AIM_TARGET, true);
-                    overlay.draw_rect(px, py - 11, 1, 7, COL_AIM_TARGET, true);
-                    overlay.draw_rect(px, py + 5, 1, 7, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px - 18, py, 11, 1, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px + 8, py, 11, 1, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px, py - 18, 1, 11, COL_AIM_TARGET, true);
+                    overlay.draw_rect(px, py + 8, 1, 11, COL_AIM_TARGET, true);
                 } else if Some(t.root) == next_root {
-                    overlay.draw_rect(px - 2, py - 2, 5, 5, COL_AIM_NEXT, true);
+                    draw_ring(overlay, px, py, 9, COL_AIM_NEXT);
+                    overlay.draw_rect(px - 2, py - 2, 4, 4, COL_AIM_NEXT, true);
+                    overlay.draw_rect(px - 12, py, 7, 1, COL_AIM_NEXT, true);
+                    overlay.draw_rect(px + 6, py, 7, 1, COL_AIM_NEXT, true);
+                    overlay.draw_rect(px, py - 12, 1, 7, COL_AIM_NEXT, true);
+                    overlay.draw_rect(px, py + 6, 1, 7, COL_AIM_NEXT, true);
                 } else {
+                    // Small yellow aim-point crosshair for everyone else.
                     overlay.draw_rect(px - 1, py - 1, 3, 3, COL_AIM_DOT, true);
+                    overlay.draw_rect(px - 5, py, 4, 1, COL_AIM_DOT, true);
+                    overlay.draw_rect(px + 2, py, 4, 1, COL_AIM_DOT, true);
+                    overlay.draw_rect(px, py - 5, 1, 4, COL_AIM_DOT, true);
+                    overlay.draw_rect(px, py + 2, 1, 4, COL_AIM_DOT, true);
                 }
             }
         }
@@ -768,92 +787,111 @@ fn aim_step(
     Some((targets[idx].root, dx, dy))
 }
 
-const DEBUG_W: i32 = 640;
-const DEBUG_H: i32 = 150;
+const TARGET_LABEL_W: i32 = 500;
+const TARGET_LABEL_H: i32 = 48;
+const NEXT_LABEL_W: i32 = 350;
+const NEXT_LABEL_H: i32 = 28;
 
-fn short_root(root: u64) -> String {
-    format!("#{:08X}", (root & 0xFFFF_FFFF) as u32)
+unsafe fn draw_ring(
+    overlay: &mut cmoverlay::Overlay,
+    cx: i32,
+    cy: i32,
+    r: i32,
+    rgb: u32,
+) {
+    let segs = 20;
+    let mut prev: Option<(i32, i32)> = None;
+    for i in 0..=segs {
+        let a = i as f32 / segs as f32 * std::f32::consts::TAU;
+        let x = cx + (r as f32 * a.cos()).round() as i32;
+        let y = cy + (r as f32 * a.sin()).round() as i32;
+        if let Some((px, py)) = prev {
+            overlay.draw_line(px, py, x, y, rgb);
+        }
+        prev = Some((x, y));
+    }
 }
 
-fn debug_lines(dbg: &AimDebug) -> Vec<(String, u32)> {
-    let mode = if dbg.silent { "SILENT:ON" } else { "SILENT:OFF" };
-    let state = if dbg.engaged {
-        "ENGAGED"
-    } else if dbg.ads_held {
-        "NO TARGET"
-    } else {
-        "IDLE"
+unsafe fn draw_corner_brackets(
+    overlay: &mut cmoverlay::Overlay,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rgb: u32,
+) {
+    let len = (w.min(h) / 4).clamp(7, 16);
+    let t = 2;
+    // top-left
+    overlay.draw_rect(x, y, len, t, rgb, true);
+    overlay.draw_rect(x, y, t, len, rgb, true);
+    // top-right
+    overlay.draw_rect(x + w - len, y, len, t, rgb, true);
+    overlay.draw_rect(x + w - t, y, t, len, rgb, true);
+    // bottom-left
+    overlay.draw_rect(x, y + h - t, len, t, rgb, true);
+    overlay.draw_rect(x, y + h - len, t, len, rgb, true);
+    // bottom-right
+    overlay.draw_rect(x + w - len, y + h - t, len, t, rgb, true);
+    overlay.draw_rect(x + w - t, y + h - len, t, len, rgb, true);
+}
+
+unsafe fn render_label_surface(
+    overlay: &cmoverlay::Overlay,
+    surface: &cmoverlay::Surface,
+    lines: &[(String, u32)],
+    border: u32,
+) {
+    let dpy = overlay.display;
+    let w = surface.width;
+    let h = surface.height;
+    surface.clear(dpy);
+    surface.fill_alpha(dpy, 0, 0, w, h, 0x050A08, 0.84);
+    surface.fill_alpha(dpy, 0, 0, w, 1, border, 1.0);
+    surface.fill_alpha(dpy, 0, h - 1, w, 1, border, 1.0);
+    surface.fill_alpha(dpy, 0, 0, 1, h, border, 1.0);
+    surface.fill_alpha(dpy, w - 1, 0, 1, h, border, 1.0);
+    let two = lines.len() > 1;
+    for (i, (text, color)) in lines.iter().enumerate() {
+        let y = if two { 6 + i as i32 * 19 } else { 7 };
+        surface.text(dpy, 10, y, 2, text, *color, 1.0);
+    }
+}
+
+fn target_label(dbg: &AimDebug) -> (Vec<(String, u32)>, String) {
+    let Some(t) = &dbg.target else {
+        return (Vec::new(), String::new());
     };
-    let target = match &dbg.target {
-        Some(t) => format!(
-            "TARGET {}  ANG {:>4.1}  DIST {:>4.1}M",
-            short_root(t.root),
-            t.angle,
-            t.dist
-        ),
-        None => "TARGET  NONE".to_string(),
-    };
-    let next = match &dbg.next {
-        Some(t) => format!(
-            "NEXT   {}  ANG {:>4.1}  DIST {:>4.1}M",
-            short_root(t.root),
-            t.angle,
-            t.dist
-        ),
-        None => "NEXT    NONE IN FOV".to_string(),
-    };
-    let aim = match dbg.target.as_ref().or(dbg.next.as_ref()) {
-        Some(t) => format!(
-            "AIM PT  X {:>6.2}  Y {:>5.2}  Z {:>6.2}",
-            t.aim.x, t.aim.y, t.aim.z
-        ),
-        None => "AIM PT  --".to_string(),
-    };
-    let shot = if let Some(dir) = dbg.shot_dir {
+    let line1 = format!(
+        "TARGET  ANG {:>4.1}  DIST {:>4.1}M",
+        t.angle, t.dist
+    );
+    let line2 = if let Some(dir) = dbg.shot_dir {
         format!(
             "SILENT SHOT DIR  {:+.3} {:+.3} {:+.3}",
             dir.x, dir.y, dir.z
         )
     } else if dbg.mouse_delta != (0, 0) {
         format!(
-            "MOUSE AIM DELTA  DX {}  DY {}",
+            "MOUSE AIM  DX {}  DY {}",
             dbg.mouse_delta.0, dbg.mouse_delta.1
         )
     } else {
-        "SHOT DIR  --".to_string()
+        "AIMBOT TARGET LOCKED".to_string()
     };
-    vec![
-        (format!("{mode}  {state}  FOV {:.0}", dbg.fov), 0x9CFF57),
-        (target, COL_AIM_TARGET),
-        (next, COL_AIM_NEXT),
-        (aim, 0xE8F5E9),
-        (shot, 0xFFD54F),
-    ]
+    let key = format!("{line1}|{line2}");
+    (
+        vec![(line1, COL_AIM_TARGET), (line2, 0xFFD54F)],
+        key,
+    )
 }
 
-unsafe fn render_debug_surface(
-    overlay: &cmoverlay::Overlay,
-    surface: &cmoverlay::Surface,
-    lines: &[(String, u32)],
-) {
-    let dpy = overlay.display;
-    surface.clear(dpy);
-    surface.fill_alpha(dpy, 0, 0, DEBUG_W, DEBUG_H, 0x050A08, 0.80);
-    surface.fill_alpha(dpy, 0, 0, DEBUG_W, 1, 0x39FF6A, 0.9);
-    surface.fill_alpha(dpy, 0, DEBUG_H - 1, DEBUG_W, 1, 0x39FF6A, 0.9);
-    surface.fill_alpha(dpy, 0, 0, 1, DEBUG_H, 0x39FF6A, 0.9);
-    surface.fill_alpha(dpy, DEBUG_W - 1, 0, 1, DEBUG_H, 0x39FF6A, 0.9);
-    for (i, (text, color)) in lines.iter().enumerate() {
-        surface.text(
-            dpy,
-            12,
-            10 + i as i32 * 26,
-            2,
-            text,
-            *color,
-            1.0,
-        );
-    }
+fn next_label(dbg: &AimDebug) -> (String, String) {
+    let Some(t) = &dbg.next else {
+        return (String::new(), String::new());
+    };
+    let line = format!("NEXT  ANG {:>4.1}  DIST {:>4.1}M", t.angle, t.dist);
+    (line.clone(), line)
 }
 
 fn main() {
@@ -927,8 +965,12 @@ fn main() {
     }
     let mut menu_cache_key = String::new();
     let mut menu_input = MenuInputState::default();
-    let debug_surface = unsafe { overlay.create_surface(DEBUG_W, DEBUG_H) };
-    let mut debug_cache_key = String::new();
+    let target_label_surface =
+        unsafe { overlay.create_surface(TARGET_LABEL_W, TARGET_LABEL_H) };
+    let next_label_surface =
+        unsafe { overlay.create_surface(NEXT_LABEL_W, NEXT_LABEL_H) };
+    let mut target_label_key = String::new();
+    let mut next_label_key = String::new();
     let mut frame: u64 = 0;
     let mut aim_lock: Option<u64> = None;
     loop {
@@ -943,10 +985,6 @@ fn main() {
         }
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
-        apply_aim_height(
-            &mut players,
-            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT),
-        );
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame
@@ -1026,6 +1064,14 @@ fn main() {
             }
         }
         let want_fire = local.map(|p| p.want_fire).unwrap_or(false);
+        // Apply aim height after menu input so an in-menu adjustment moves the
+        // marker/aim point on the same frame even before the file re-read.
+        let aim_height = if menu.open {
+            menu.settings.aim_height
+        } else {
+            read_f32("/tmp/cmaim_aim_height", CHEST_HEIGHT)
+        };
+        apply_aim_height(&mut players, aim_height);
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
         let silent = read_silent_flag(SILENT_FLAG_PATH);
@@ -1057,12 +1103,8 @@ fn main() {
             fill_aim_preview(&cam, &players, &mut aim_debug);
         }
         let show_debug = menu::aim_debug_enabled();
-        let dbg_lines = debug_lines(&aim_debug);
-        let dbg_key = dbg_lines
-            .iter()
-            .map(|(s, _)| s.as_str())
-            .collect::<Vec<_>>()
-            .join("|");
+        let (tgt_lines, tgt_key) = target_label(&aim_debug);
+        let (next_line, next_key) = next_label(&aim_debug);
         unsafe {
             overlay.clear();
             if local_alive && cam_valid {
@@ -1070,14 +1112,66 @@ fn main() {
                 draw_radar(&mut overlay, &cam, &players);
             }
             if show_debug && local_alive && cam_valid {
-                if let Some(surf) = debug_surface.as_ref() {
-                    if frame % 4 == 0 && dbg_key != debug_cache_key {
-                        render_debug_surface(&overlay, surf, &dbg_lines);
-                        debug_cache_key = dbg_key;
+                let center_x = overlay.width / 2;
+                let center_y = overlay.height / 2;
+                // Redirect line from the physical crosshair to the silent-aim
+                // target point (shows exactly what the bullet is being sent to).
+                if let Some(t) = &aim_debug.target {
+                    if let Some(ap) = cam.project(t.aim) {
+                        let px = ap.x.round() as i32;
+                        let py = ap.y.round() as i32;
+                        if aim_debug.engaged {
+                            overlay.draw_line(center_x, center_y, px, py, COL_AIM_TARGET);
+                            draw_ring(&mut overlay, center_x, center_y, 8, COL_AIM_TARGET);
+                        }
+                        if let Some(surf) = target_label_surface.as_ref() {
+                            if !tgt_lines.is_empty()
+                                && tgt_key != target_label_key
+                                && frame % 4 == 0
+                            {
+                                render_label_surface(
+                                    &overlay,
+                                    surf,
+                                    &tgt_lines,
+                                    COL_AIM_TARGET,
+                                );
+                                target_label_key = tgt_key.clone();
+                            }
+                            let lx = if px + 18 + TARGET_LABEL_W > overlay.width - 8 {
+                                px - TARGET_LABEL_W - 18
+                            } else {
+                                px + 18
+                            }
+                            .clamp(8, (overlay.width - TARGET_LABEL_W - 8).max(8));
+                            let ly = (py - 62).clamp(8, (overlay.height - TARGET_LABEL_H - 8).max(8));
+                            overlay.composite_surface(surf, lx, ly);
+                        }
                     }
-                    let dx = 20;
-                    let dy = (overlay.height - DEBUG_H - 20).max(0);
-                    overlay.composite_surface(surf, dx, dy);
+                }
+                if let Some(t) = &aim_debug.next {
+                    if let Some(np) = cam.project(t.aim) {
+                        let nx = np.x.round() as i32;
+                        let ny = np.y.round() as i32;
+                        if let Some(surf) = next_label_surface.as_ref() {
+                            if !next_line.is_empty() && next_key != next_label_key {
+                                render_label_surface(
+                                    &overlay,
+                                    surf,
+                                    &[(next_line.clone(), COL_AIM_NEXT)],
+                                    COL_AIM_NEXT,
+                                );
+                                next_label_key = next_key.clone();
+                            }
+                            let lx = if nx + 16 + NEXT_LABEL_W > overlay.width - 8 {
+                                nx - NEXT_LABEL_W - 16
+                            } else {
+                                nx + 16
+                            }
+                            .clamp(8, (overlay.width - NEXT_LABEL_W - 8).max(8));
+                            let ly = (ny + 14).clamp(8, (overlay.height - NEXT_LABEL_H - 8).max(8));
+                            overlay.composite_surface(surf, lx, ly);
+                        }
+                    }
                 }
             }
             if menu.open {

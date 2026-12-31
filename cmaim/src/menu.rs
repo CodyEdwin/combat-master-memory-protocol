@@ -4,6 +4,7 @@
 //! Navigation: D-pad/arrows, A/Enter select, B/Esc back, left/right adjust.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 
 use cmoverlay::font::text_width;
 use cmoverlay::{Overlay, Surface};
@@ -101,8 +102,20 @@ fn read_toggle(path: &str, default: bool) -> bool {
     }
 }
 
+/// Write a /tmp control file atomically via temp+rename and make it mode 0666.
+/// cmaim runs as root while the GUI runs as the desktop user; `fs::write` on an
+/// existing /tmp file owned by the other user fails with EACCES under
+/// fs.protected_regular=1, whereas rename + 0666 works for both sides.
+fn write_control(path: &str, data: &str) {
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    if fs::write(&tmp, data).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o666));
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
 fn write_toggle(path: &str, on: bool) {
-    let _ = fs::write(path, if on { "1\n" } else { "0\n" });
+    write_control(path, if on { "1\n" } else { "0\n" });
 }
 
 fn read_hex(path: &str, default: &str) -> String {
@@ -118,7 +131,7 @@ fn read_hex(path: &str, default: &str) -> String {
 }
 
 fn write_f32(path: &str, v: f32) {
-    let _ = fs::write(path, format!("{v:.4}\n"));
+    write_control(path, &format!("{v:.4}\n"));
 }
 
 impl Settings {
@@ -148,8 +161,8 @@ impl Settings {
     }
 
     pub fn save_colors(&self) {
-        let _ = fs::write(PATH_VISIBLE_COLOR, format!("{}\n", self.visible_color));
-        let _ = fs::write(PATH_OCCLUDED_COLOR, format!("{}\n", self.occluded_color));
+        write_control(PATH_VISIBLE_COLOR, &format!("{}\n", self.visible_color));
+        write_control(PATH_OCCLUDED_COLOR, &format!("{}\n", self.occluded_color));
     }
 
     pub fn reset_to_defaults(&mut self) {
@@ -295,7 +308,7 @@ impl Menu {
                     value: if self.aim_on { "ON" } else { "OFF" }.into(),
                 },
                 Row {
-                    label: "AIM DEBUG HUD",
+                    label: "AIM DEBUG VISUALS",
                     value: if self.aim_debug_on { "ON" } else { "OFF" }.into(),
                 },
                 Row {

@@ -84,7 +84,7 @@ overlay (no external window, no game input grab):
   and occluded color palette cycles), `SYSTEM` (aimbot enabled, reset defaults,
   close menu). Every change is written live to the same `/tmp` control files
   used by the GUI/CLI, so both menus stay in sync on next reload.
-- **SYSTEM** also has an **AIM DEBUG HUD** toggle (`/tmp/cmaim_aim_debug`,
+- **SYSTEM** also has an **AIM DEBUG VISUALS** toggle (`/tmp/cmaim_aim_debug`,
   default ON; menu or `echo 0 >/tmp/cmaim_aim_debug` to hide).
 - **Rendering:** the panel is drawn into a cached offscreen 32-bit ARGB
   XRender pixmap/surface (custom 5x7 bitmap font) and composited onto the
@@ -96,31 +96,40 @@ overlay (no external window, no game input grab):
   ESP/radar intact. Unit tests cover navigation/enter/back, value clamping and
   color cycling.
 
-## Aim / silent-aim debug overlay
+## Aim / silent-aim debug visuals
 
-Every alive enemy red box now gets a dot at its exact aim point (the configured
-aim height, chest `1.00 m` by default). The currently selected aimbot target
-gets a cyan dot + crosshair arms, and the next-closest candidate in the FOV
-gets an orange dot. A bottom-left debug HUD (toggle in menu **SYSTEM → AIM
-DEBUG HUD**, default ON) shows live silent-aim state:
+Debug info is drawn **in front of the player on the targets** (no corner text
+panel). Toggle in menu **SYSTEM → AIM DEBUG VISUALS** (`/tmp/cmaim_aim_debug`,
+default ON).
 
-```
-SILENT:ON  ENGAGED  FOV 25
-TARGET #1974D000  ANG  6.0  DIST 29.1M
-NEXT   #EF7887E0  ANG 20.7  DIST 35.1M
-AIM PT  X  13.46  Y  1.61  Z  -4.32
-SILENT SHOT DIR  +0.986 -0.128 +0.107
-```
+- Every alive enemy red box has a small yellow crosshair at its exact aim point
+  (configured aim height, chest `1.00 m` by default).
+- The active aimbot target has a cyan ring + large crosshair at its aim point,
+  cyan corner brackets around its box, and a cyan dashed redirect line from the
+  physical crosshair (screen center, marked with a small cyan ring) to the
+  aim point — showing exactly where the bullet is redirected while the view
+  stays still. A floating label next to the target shows
+  `TARGET  ANG 6.0  DIST 29.1M` plus `SILENT SHOT DIR +0.986 -0.128 +0.107`
+  (or `MOUSE AIM DX/DY` when silent aim is off).
+- The next-closest candidate in FOV has an orange ring/crosshair and a floating
+  label `NEXT  ANG 20.7  DIST 35.1M`, so you can see what it will go for next
+  even while idle.
 
-`ENGAGED` means the current ADS/fire gate selected `TARGET` (lock hysteresis
-included); `TARGET NONE` is shown when idle, while `NEXT` always previews the
-closest candidate inside FOV. `SILENT SHOT DIR` is the exact normalized
-camera→target vector written to `/tmp/cm_silent_target.txt` (replaced by
-`MOUSE AIM DELTA DX/DY` when silent aim is off). Live-validated on PID 39149
-with screenshots: idle HUD showed `TARGET NONE` + `NEXT #10907A8D ANG 15.2`,
-then holding right mouse switched to `SILENT:ON ENGAGED TARGET #1974D000 ANG
-6.0`, cyan crosshair on the target's chest, orange dot on the next candidate,
-and `SILENT SHOT DIR +0.986 -0.128 +0.107`.
+Labels are cached small offscreen ARGB surfaces positioned beside the projected
+aim point (flipping/clamping at screen edges) and composited per frame; no
+bottom-left HUD box. Live-validated on PID 66425: idle match screenshot showed
+orange `NEXT ANG 2.2 DIST 13.4M` reticle/label on the nearest enemy and yellow
+aim-point crosshairs on the rest.
+
+### In-menu setting writes
+
+The in-game menu runs inside the root-launched `cmaim` process while the GUI
+runs as the desktop user. Under `fs.protected_regular=1`, direct `fs::write`
+on an existing `/tmp` file owned by the other user fails with `EACCES`, which
+previously made menu changes (e.g. aim height) update only in memory and snap
+back on close. `cmaim/src/menu.rs` now writes every control file atomically via
+a temp file + `chmod 0666` + rename, so both menu (root) and GUI (user) writes
+persist; in-menu changes also apply immediately to the marker/aim point.
 
 ## Silent aim
 
