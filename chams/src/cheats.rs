@@ -4,6 +4,17 @@ use std::fs;
 
 pub const PATH_CANTED_ADS: &str = "/tmp/cmaim_canted_ads";
 pub const PATH_CHAMS_WIREFRAME: &str = "/tmp/cmaim_chams_wireframe";
+pub const PATH_XP_MULT_ENABLED: &str = "/tmp/cmaim_xp_mult_enabled";
+pub const PATH_XP_MULT: &str = "/tmp/cmaim_xp_mult";
+
+/// Reads a float control file, falling back when missing/garbage.
+fn read_f32_file(path: &str, default: f32) -> f32 {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
 
 fn read_toggle(path: &str) -> bool {
     match fs::read_to_string(path) {
@@ -19,6 +30,9 @@ fn read_toggle(path: &str) -> bool {
 pub struct Toggles {
     pub canted_ads: bool,
     pub chams_wireframe: bool,
+    /// Host-lobby XP/score multiplier, edited from the in-game XP page.
+    pub xp_mult_enabled: bool,
+    pub xp_mult: f32,
 }
 
 impl Toggles {
@@ -26,6 +40,9 @@ impl Toggles {
         Self {
             canted_ads: read_toggle(PATH_CANTED_ADS),
             chams_wireframe: read_toggle(PATH_CHAMS_WIREFRAME),
+            xp_mult_enabled: read_toggle(PATH_XP_MULT_ENABLED),
+            xp_mult: read_f32_file(PATH_XP_MULT, 1.0)
+                .clamp(0.1, crate::lobby::MAX_SCORE_MULTIPLIER),
         }
     }
 }

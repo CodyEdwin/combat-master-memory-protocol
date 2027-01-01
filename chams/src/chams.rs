@@ -216,6 +216,14 @@ pub struct BonePoints {
 /// +0x50 on that object (live KC and DM dumps both place it there).
 const OFF_MODE_SYSTEM_STATIC_REF: usize = 0x0;
 const OFF_MODE_SYSTEM_CREATION_DATA: usize = 0x50;
+/// `BaseGameModeSystem<T>._playerScoreSystem` (+0x68) is the live
+/// `DistributePlayerScoreSystem` for that mode system (cross-checked live:
+/// it equals the instance whose `_gameModeSystem` matches the `Ref` static).
+const OFF_MODE_SYSTEM_PLAYER_SCORE: usize = 0x68;
+/// `DistributePlayerScoreSystem._gameModeSystem` (+0x10) and the award
+/// multiplier `_scoreMultiplier` (+0x18, f32) the XP page edits.
+const OFF_SCORE_SYSTEM_MODE: usize = 0x10;
+const OFF_SCORE_SYSTEM_MULT: usize = 0x18;
 /// Run the applier about once a second (Update ticks, not rendered frames).
 const LOBBY_APPLY_INTERVAL: u64 = 60;
 
@@ -327,6 +335,13 @@ pub struct Chams {
     lobby_target_logged: bool,
     /// True while a host-lobby rule set is being enforced (control file on).
     lobby_active: bool,
+    /// `CombatMaster.Battle.GameSession.DistributePlayerScoreSystem` class: the
+    /// live award multiplier (`_scoreMultiplier` at +0x18) the XP page edits.
+    /// Null when unresolved.
+    score_system_cls: *mut c_void,
+    /// Last `(instance, value)` written to the live score system, so the
+    /// applier only logs when it actually changes something.
+    last_xp_mult: Option<(usize, f32)>,
     player_sig: Vec<usize>,
     last_map_tick: u64,
     physics_linecast: *mut c_void,
@@ -553,6 +568,15 @@ impl Chams {
             "CombatMaster.Battle.GameSession",
             "BaseGameModeSystem",
         );
+        // The live award system: `DistributePlayerScoreSystem._scoreMultiplier`
+        // (+0x18) is the field the game actually multiplies the end-of-match
+        // award by (the creation-data `ScoreMultiplier` proved inert live).
+        let score_system_cls = api.find_class(
+            images,
+            battle,
+            "CombatMaster.Battle.GameSession",
+            "DistributePlayerScoreSystem",
+        );
         if creation_data_cls.is_null() || mode_system_cls.is_null() {
             crate::log::log_once(
                 "lobby-no-class",
@@ -642,6 +666,8 @@ impl Chams {
             bone_roles: HashMap::new(),
             creation_data_cls,
             mode_system_cls,
+            score_system_cls,
+            last_xp_mult: None,
             last_lobby_rules: None,
             last_lobby_tick: 0,
             lobby_target_logged: false,
@@ -728,6 +754,7 @@ impl Chams {
         // reaches the live creation data through a static-anchored pointer
         // chain so it never adds an arena scan to the frame.
         self.apply_host_lobby();
+        self.apply_xp_multiplier();
         if self.ticks % 60 == 0 {
             self.refresh_colors();
         }
@@ -1134,6 +1161,75 @@ impl Chams {
                 after.score_multiplier
             ));
         }
+    }
+
+    /// Apply the XP (score) multiplier from the in-game menu.
+    ///
+    /// Reads the two control files written by the XP menu page
+    /// (`/tmp/cmaim_xp_mult_enabled`, `/tmp/cmaim_xp_mult`) and writes the live
+    /// `DistributePlayerScoreSystem._scoreMultiplier` (+0x18, f32) on the
+    /// instance belonging to the current mode system.
+    ///
+    /// The instance is allocated per match, so it is re-resolved every pass:
+    /// `BaseGameModeSystem` +0xB8 -> static `Ref` (+0x0) -> live `<mode>GameModeSystem`
+    /// -> `_playerScoreSystem` (+0x68), with a klass check on the score system
+    /// and a cross-check that its `_gameModeSystem` (+0x10) equals `Ref`.
+    unsafe fn apply_xp_multiplier(&mut self) {
+        if self.mode_system_cls.is_null() || self.score_system_cls.is_null() {
+            return;
+        }
+        let want = if self.cheat_toggles.xp_mult_enabled {
+            self.cheat_toggles.xp_mult
+        } else {
+            1.0
+        };
+        let Some(system) = self.find_live_score_system() else {
+            return;
+        };
+        let current = *(system.add(OFF_SCORE_SYSTEM_MULT) as *const f32);
+        // Only touch memory when the value actually differs (and only log then):
+        // this runs every apply pass, and the lobby loop is where lag came from.
+        if (current - want).abs() <= 1e-6 {
+            return;
+        }
+        std::ptr::write_volatile(system.add(OFF_SCORE_SYSTEM_MULT) as *mut f32, want);
+        let after = *(system.add(OFF_SCORE_SYSTEM_MULT) as *const f32);
+        self.last_xp_mult = Some((system as usize, after));
+        log_line(&format!(
+            "xp multiplier: wrote _scoreMultiplier@0x18 <- {want} (was {current}) on {system:p} -> read-back {after}"
+        ));
+    }
+
+    /// Resolve the live `DistributePlayerScoreSystem` through the static chain.
+    ///
+    /// Returns `None` when there is no live match (the static `Ref` is null in
+    /// the menu) or when the candidate fails its klass/identity checks, so a
+    /// stale or unrelated object can never be written.
+    unsafe fn find_live_score_system(&self) -> Option<*mut u8> {
+        let statics = *((self.mode_system_cls as *const u8).add(OFF_CLASS_STATIC_FIELDS)
+            as *const *mut c_void);
+        if statics.is_null() {
+            return None;
+        }
+        let mode_system = *(statics.add(OFF_MODE_SYSTEM_STATIC_REF) as *const *mut c_void);
+        if mode_system.is_null() || !is_alive(mode_system) {
+            return None;
+        }
+        let system =
+            *((mode_system as *const u8).add(OFF_MODE_SYSTEM_PLAYER_SCORE) as *const *mut c_void);
+        if system.is_null() || !is_alive(system) {
+            return None;
+        }
+        // An unrelated object in that slot must not be written: both the klass
+        // pointer and the back-pointer to the live mode system have to agree.
+        if *(system as *const *mut c_void) != self.score_system_cls {
+            return None;
+        }
+        let back = *(system.add(OFF_SCORE_SYSTEM_MODE) as *const *mut c_void);
+        if back != mode_system {
+            return None;
+        }
+        Some(system as *mut u8)
     }
 
     /// Read live toggles.

@@ -21,6 +21,16 @@ pub const PATH_OCCLUDED_COLOR: &str = "/tmp/cmchams_occluded_color";
 pub const PATH_AIM_OFF: &str = "/tmp/cmaim_aim_off";
 pub const PATH_AIM_DEBUG: &str = "/tmp/cmaim_aim_debug";
 pub const PATH_CHAMS_WIREFRAME: &str = "/tmp/cmaim_chams_wireframe";
+pub const PATH_XP_MULT_ENABLED: &str = "/tmp/cmaim_xp_mult_enabled";
+pub const PATH_XP_MULT: &str = "/tmp/cmaim_xp_mult";
+
+/// XP (score) multiplier ladder the left/right adjust steps through.
+pub const XP_MULT_LADDER: &[f32] = &[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0];
+/// Upper bound written to the game: matches `lobby::MAX_SCORE_MULTIPLIER`.
+pub const MAX_XP_MULT: f32 = 100.0;
+pub const DEFAULT_XP_MULT: f32 = 10.0;
+/// Off by default so a session that never opens the XP page behaves as before.
+pub const DEFAULT_XP_MULT_ENABLED: bool = false;
 
 pub const DEFAULT_AIM_PRESET: u8 = 2;
 pub const AIM_PRESETS: [&str; 5] = ["HEAD", "NECK", "CHEST", "STOMACH", "LEGS"];
@@ -44,6 +54,7 @@ pub enum Page {
     Main,
     Aimbot,
     Chams,
+    Xp,
     System,
 }
 
@@ -70,6 +81,10 @@ pub struct Settings {
     pub visible_color: String,
     pub occluded_color: String,
     pub chams_wireframe: bool,
+    /// Host-lobby XP (score) multiplier: whether it is applied at all.
+    pub xp_mult_enabled: bool,
+    /// The multiplier value written to the award system, in `XP_MULT_LADDER`.
+    pub xp_mult: f32,
 }
 
 impl Default for Settings {
@@ -85,6 +100,8 @@ impl Default for Settings {
             visible_color: DEFAULT_VISIBLE_COLOR.into(),
             occluded_color: DEFAULT_OCCLUDED_COLOR.into(),
             chams_wireframe: false,
+            xp_mult_enabled: DEFAULT_XP_MULT_ENABLED,
+            xp_mult: DEFAULT_XP_MULT,
         }
     }
 }
@@ -159,6 +176,8 @@ impl Settings {
             visible_color: read_hex(PATH_VISIBLE_COLOR, DEFAULT_VISIBLE_COLOR),
             occluded_color: read_hex(PATH_OCCLUDED_COLOR, DEFAULT_OCCLUDED_COLOR),
             chams_wireframe: read_toggle(PATH_CHAMS_WIREFRAME, false),
+            xp_mult_enabled: read_toggle(PATH_XP_MULT_ENABLED, DEFAULT_XP_MULT_ENABLED),
+            xp_mult: read_f32(PATH_XP_MULT, DEFAULT_XP_MULT).clamp(0.0, MAX_XP_MULT),
         }
     }
 
@@ -179,11 +198,28 @@ impl Settings {
         write_toggle(PATH_CHAMS_WIREFRAME, self.chams_wireframe);
     }
 
+    /// Persist the XP multiplier toggle and value for the applier.
+    pub fn save_xp(&self) {
+        write_toggle(PATH_XP_MULT_ENABLED, self.xp_mult_enabled);
+        write_f32(PATH_XP_MULT, self.xp_mult);
+    }
+
     pub fn reset_to_defaults(&mut self) {
         *self = Self::default();
         self.save_aim();
         self.save_colors();
+        self.save_xp();
     }
+}
+
+/// Step through `XP_MULT_LADDER`, wrapping at both ends.
+pub fn step_xp_mult(current: f32, dir: i32) -> f32 {
+    let n = XP_MULT_LADDER.len() as i32;
+    let idx = XP_MULT_LADDER
+        .iter()
+        .position(|v| (v - current).abs() < 0.001)
+        .unwrap_or(0) as i32;
+    XP_MULT_LADDER[((idx + dir).rem_euclid(n)) as usize]
 }
 
 pub fn adjust_f32(value: f32, delta: f32, min: f32, max: f32) -> f32 {
@@ -245,9 +281,10 @@ impl Menu {
 
     fn row_count(&self) -> usize {
         match self.page {
-            Page::Main => 3,
+            Page::Main => 4,
             Page::Aimbot => 7,
             Page::Chams => 3,
+            Page::Xp => 2,
             Page::System => 4,
         }
     }
@@ -269,6 +306,10 @@ impl Menu {
                 },
                 Row {
                     label: "CHAMS COLORS",
+                    value: "ENTER >".into(),
+                },
+                Row {
+                    label: "XP MULTIPLIER",
                     value: "ENTER >".into(),
                 },
                 Row {
@@ -320,6 +361,16 @@ impl Menu {
                     value: if s.chams_wireframe { "ON" } else { "OFF" }.into(),
                 },
             ],
+            Page::Xp => vec![
+                Row {
+                    label: "XP MULTIPLIER",
+                    value: if s.xp_mult_enabled { "ON" } else { "OFF" }.into(),
+                },
+                Row {
+                    label: "MULTIPLIER VALUE",
+                    value: format!("x{:.0}", s.xp_mult),
+                },
+            ],
             Page::System => vec![
                 Row {
                     label: "AIMBOT ENABLED",
@@ -346,6 +397,7 @@ impl Menu {
             Page::Main => "MAIN MENU",
             Page::Aimbot => "AIMBOT",
             Page::Chams => "CHAMS COLORS",
+            Page::Xp => "XP MULTIPLIER",
             Page::System => "SYSTEM",
         }
     }
@@ -434,6 +486,15 @@ impl Menu {
                 }
                 s.save_colors();
             }
+            Page::Xp => {
+                let s = &mut self.settings;
+                match sel {
+                    0 if dir != 0 => s.xp_mult_enabled = !s.xp_mult_enabled,
+                    1 if dir != 0 => s.xp_mult = step_xp_mult(s.xp_mult, dir),
+                    _ => {}
+                }
+                s.save_xp();
+            }
             Page::System => match sel {
                 0 => {
                     self.aim_on = !self.aim_on;
@@ -466,6 +527,7 @@ impl Menu {
                 self.page = match self.selected_main {
                     0 => Page::Aimbot,
                     1 => Page::Chams,
+                    2 => Page::Xp,
                     _ => Page::System,
                 };
                 self.selected_sub = 0;
@@ -486,6 +548,7 @@ impl Menu {
                 true
             }
             Page::Chams => self.adjust(1),
+            Page::Xp => self.adjust(1),
             Page::System => self.adjust(0),
         }
     }
@@ -497,7 +560,7 @@ impl Menu {
 
     pub fn cache_key(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.open as u8,
             self.page as u8,
             self.selected(),
@@ -513,7 +576,8 @@ impl Menu {
             self.aim_on as u8,
             self.aim_debug_on as u8,
             self.settings.chams_wireframe as u8,
-            ""
+            self.settings.xp_mult_enabled as u8,
+            self.settings.xp_mult,
         )
     }
 }
@@ -647,5 +711,80 @@ mod tests {
         assert_eq!(m.page, Page::Main);
         m.handle(Action::Back);
         assert!(!m.open);
+    }
+
+    #[test]
+    fn xp_mult_ladder_steps_and_wraps() {
+        assert_eq!(step_xp_mult(1.0, 1), 2.0);
+        assert_eq!(step_xp_mult(1.0, -1), 100.0);
+        assert_eq!(step_xp_mult(100.0, 1), 1.0);
+        assert_eq!(step_xp_mult(10.0, 1), 25.0);
+        // An off-ladder value still steps from a sane anchor instead of panicking.
+        assert!(XP_MULT_LADDER.contains(&step_xp_mult(33.0, 1)));
+    }
+
+    #[test]
+    fn xp_page_has_toggle_and_value_rows() {
+        let mut m = Menu {
+            open: true,
+            page: Page::Xp,
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        let rows = m.rows();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "XP MULTIPLIER");
+        assert_eq!(rows[0].value, "OFF");
+        assert_eq!(rows[1].label, "MULTIPLIER VALUE");
+        // Row 0 toggles on select.
+        m.handle(Action::Select);
+        assert!(m.settings.xp_mult_enabled);
+        assert_eq!(m.rows()[0].value, "ON");
+        // Row 1 steps the value with left/right.
+        m.handle(Action::Down);
+        m.handle(Action::Right);
+        assert_eq!(m.settings.xp_mult, 25.0);
+        assert_eq!(m.rows()[1].value, "x25");
+    }
+
+    #[test]
+    fn xp_page_is_reachable_from_main() {
+        let mut m = Menu {
+            open: true,
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        // Main menu now lists the XP page before SYSTEM.
+        assert_eq!(m.row_count(), 4);
+        for _ in 0..2 {
+            m.handle(Action::Down);
+        }
+        m.handle(Action::Select);
+        assert_eq!(m.page, Page::Xp);
+        m.handle(Action::Back);
+        assert_eq!(m.page, Page::Main);
+    }
+
+    #[test]
+    fn cache_key_changes_with_xp_settings() {
+        let a = Menu {
+            open: false,
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        let mut b = Menu {
+            open: false,
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        b.settings.xp_mult_enabled = true;
+        assert_ne!(a.cache_key(), b.cache_key());
+        let mut c = Menu {
+            open: false,
+            settings: Settings::default(),
+            ..Default::default()
+        };
+        c.settings.xp_mult = 50.0;
+        assert_ne!(a.cache_key(), c.cache_key());
     }
 }
