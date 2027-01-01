@@ -206,6 +206,19 @@ pub struct BonePoints {
     pub valid: bool,
 }
 
+/// Host-lobby applier (opt-in control file `/tmp/cmaim_host_lobby`).
+///
+/// The live creation data is reached by a static-anchored pointer chain, never
+/// an arena scan (a full scan in the lobby is exactly the stall the lag fix
+/// removed):
+/// `BaseGameModeSystem` static `Ref` (+0x0 in the statics block) holds the
+/// live `<mode>GameModeSystem`, and `BaseGameModeSystem<T>._creationData` is at
+/// +0x50 on that object (live KC and DM dumps both place it there).
+const OFF_MODE_SYSTEM_STATIC_REF: usize = 0x0;
+const OFF_MODE_SYSTEM_CREATION_DATA: usize = 0x50;
+/// Run the applier about once a second (Update ticks, not rendered frames).
+const LOBBY_APPLY_INTERVAL: u64 = 60;
+
 /// Skeleton layout of one `SkinnedMeshRenderer`, resolved once.
 ///
 /// `skinned_bone_points` identifies anatomically named bones by calling the
@@ -299,6 +312,21 @@ pub struct Chams {
     /// change for a given renderer, so resolve them once and cache the indices;
     /// every later frame only needs `get_position` per bone.
     bone_roles: HashMap<usize, BoneRoleMap>,
+    /// `CombatMaster.Battle.ProtocolTokens.GameModeSystemCreationData` class,
+    /// the object the host's match rules live in. Null when unresolved.
+    creation_data_cls: *mut c_void,
+    /// `CombatMaster.Battle.GameSession.BaseGameModeSystem` class, whose
+    /// static `Ref` holds the live mode system (and from it `_creationData`).
+    mode_system_cls: *mut c_void,
+    /// Last host-lobby rule text applied, so the control file is re-read only
+    /// when it changes and the log does not repeat on an unchanged lobby.
+    last_lobby_rules: Option<String>,
+    /// Tick of the last host-lobby applier run.
+    last_lobby_tick: u64,
+    /// True once the applier has logged that it found the live creation data.
+    lobby_target_logged: bool,
+    /// True while a host-lobby rule set is being enforced (control file on).
+    lobby_active: bool,
     player_sig: Vec<usize>,
     last_map_tick: u64,
     physics_linecast: *mut c_void,
@@ -508,6 +536,32 @@ impl Chams {
         // identify skeleton bones (head/neck/spine) once the bone array is read.
         let transform_get_name = api.method(transform_cls, "get_name", 0);
         let layer_mask_cls = api.find_class(images, core, "UnityEngine", "LayerMask");
+        // Host-lobby applier: the host's match rules live in
+        // `GameModeSystemCreationData`; resolve its class so the applier can
+        // verify a candidate object before touching it, and the
+        // `BaseGameModeSystem` class whose static `Ref` anchors the live mode
+        // system (no arena scan).
+        let creation_data_cls = api.find_class(
+            images,
+            battle,
+            "CombatMaster.Battle.ProtocolTokens",
+            "GameModeSystemCreationData",
+        );
+        let mode_system_cls = api.find_class(
+            images,
+            battle,
+            "CombatMaster.Battle.GameSession",
+            "BaseGameModeSystem",
+        );
+        if creation_data_cls.is_null() || mode_system_cls.is_null() {
+            crate::log::log_once(
+                "lobby-no-class",
+                &format!(
+                    "host lobby: class lookup failed (creation_data={creation_data_cls:p} \
+                     mode_system={mode_system_cls:p}); applier disabled"
+                ),
+            );
+        }
         let layer_to_name = api.method(layer_mask_cls, "LayerToName", 1);
         // Linecast(Vector3 start, Vector3 end, int layerMask, QueryTriggerInteraction)
         let physics_linecast =
@@ -586,6 +640,12 @@ impl Chams {
             actor_renderers: HashMap::new(),
             renderer_layers: HashMap::new(),
             bone_roles: HashMap::new(),
+            creation_data_cls,
+            mode_system_cls,
+            last_lobby_rules: None,
+            last_lobby_tick: 0,
+            lobby_target_logged: false,
+            lobby_active: false,
             player_sig: Vec::new(),
             last_map_tick: 0,
             physics_linecast,
@@ -664,6 +724,10 @@ impl Chams {
             self.cheat_toggles = crate::cheats::Toggles::load();
         }
         self.apply_cheats();
+        // Host-lobby applier: opt-in (control file), once a second, and it
+        // reaches the live creation data through a static-anchored pointer
+        // chain so it never adds an arena scan to the frame.
+        self.apply_host_lobby();
         if self.ticks % 60 == 0 {
             self.refresh_colors();
         }
@@ -945,7 +1009,134 @@ impl Chams {
         self.wireframe_modified.clear();
     }
 
-    /// Apply live GUI toggles.
+    /// Run the host-lobby applier about once a second (Update ticks).
+    ///
+    /// Opt-in: nothing happens unless the control file
+    /// [`crate::lobby::CONTROL_PATH`] exists. The live creation data is reached
+    /// through a pointer chain, never an arena scan, because a full scan in the
+    /// lobby is exactly the stall the lag fix removed.
+    /// The live `GameModeSystemCreationData` for the current session.
+    ///
+    /// Anchored on the `BaseGameModeSystem` static `Ref` (the live mode
+    /// system), then `_creationData` at +0x50 — a handful of reads, never a
+    /// scan. The candidate is klass-checked against the resolved
+    /// `GameModeSystemCreationData` class before any byte is written.
+    unsafe fn find_creation_data(&self) -> Option<*mut c_void> {
+        if self.mode_system_cls.is_null() || self.creation_data_cls.is_null() {
+            return None;
+        }
+        let statics = *((self.mode_system_cls as *const u8).add(OFF_CLASS_STATIC_FIELDS)
+            as *const *mut c_void);
+        if statics.is_null() {
+            return None;
+        }
+        let mode_system = *(statics.add(OFF_MODE_SYSTEM_STATIC_REF) as *const *mut c_void);
+        if mode_system.is_null() || !is_alive(mode_system) {
+            return None;
+        }
+        let creation =
+            *((mode_system as *const u8).add(OFF_MODE_SYSTEM_CREATION_DATA) as *const *mut c_void);
+        if creation.is_null() || !is_alive(creation) {
+            return None;
+        }
+        let klass = *(creation as *const *mut c_void);
+        if klass != self.creation_data_cls {
+            return None;
+        }
+        Some(creation)
+    }
+
+    unsafe fn apply_host_lobby(&mut self) {
+        if self.creation_data_cls.is_null() || self.mode_system_cls.is_null() {
+            return;
+        }
+        let enabled = std::path::Path::new(crate::lobby::CONTROL_PATH).exists();
+        if !enabled {
+            if self.lobby_active {
+                self.lobby_active = false;
+                self.last_lobby_rules = None;
+                log_line("host lobby: control file removed, rules no longer applied");
+            }
+            return;
+        }
+        if self.last_lobby_tick != 0
+            && self.ticks.saturating_sub(self.last_lobby_tick) < LOBBY_APPLY_INTERVAL
+        {
+            return;
+        }
+        self.last_lobby_tick = self.ticks;
+        let text = std::fs::read_to_string(crate::lobby::CONTROL_PATH).unwrap_or_default();
+        let rules = crate::lobby::LobbyRules::parse(&text);
+        self.lobby_active = true;
+        let Some(target) = self.find_creation_data() else {
+            log_once(
+                "lobby-no-target",
+                "host lobby: no live GameModeSystemCreationData yet (waiting for a match)",
+            );
+            return;
+        };
+        // SAFETY: `target` was klass-checked against `creation_data_cls`.
+        let raw = std::slice::from_raw_parts(target as *const u8, crate::lobby::SNAPSHOT_LEN);
+        let Some(live) = crate::lobby::LobbySnapshot::from_bytes(raw) else {
+            return;
+        };
+        if !self.lobby_target_logged {
+            self.lobby_target_logged = true;
+            log_line(&format!(
+                "host lobby: creation data at {target:p} max_players={} duration={} bots={} difficulty={} x{}",
+                live.max_players,
+                live.match_duration,
+                !live.disable_bot,
+                live.bots_difficulty,
+                live.score_multiplier
+            ));
+        }
+        // Host-only restricts humans, never the bot population: warn loudly if
+        // a rule set would stop bots from fighting (bots off or cap too small).
+        if !rules.bots_can_fight() {
+            log_once(
+                "lobby-bots-off",
+                "host lobby: rules leave bots unable to fight (bots=off); the lobby will not be a bot match",
+            );
+        }
+        let writes = rules.writes(&live);
+        if writes.is_empty() {
+            if self.last_lobby_rules.as_deref() != Some(text.as_str()) {
+                self.last_lobby_rules = Some(text.clone());
+                log_line("host lobby: live match rules already match the control file");
+            }
+            return;
+        }
+        for w in &writes {
+            std::ptr::copy_nonoverlapping(
+                w.value.to_bytes().as_ptr(),
+                (target as *mut u8).add(w.offset),
+                w.value.to_bytes().len(),
+            );
+            log_line(&format!("host lobby: wrote {}", w.describe()));
+        }
+        self.last_lobby_rules = Some(text);
+        // Read back so the log records what actually landed in memory.
+        let after_raw = std::slice::from_raw_parts(target as *const u8, crate::lobby::SNAPSHOT_LEN);
+        if let Some(after) = crate::lobby::LobbySnapshot::from_bytes(after_raw) {
+            if !after.is_plausible() {
+                log_once(
+                    "lobby-implausible-after",
+                    "host lobby: read-back after write looks implausible (fields may be stale)",
+                );
+            }
+            log_line(&format!(
+                "host lobby: read-back max_players={} duration={} bots={} difficulty={} x{}",
+                after.max_players,
+                after.match_duration,
+                !after.disable_bot,
+                after.bots_difficulty,
+                after.score_multiplier
+            ));
+        }
+    }
+
+    /// Read live toggles.
     unsafe fn apply_cheats(&mut self) {
         self.set_canted_ads_patch(self.cheat_toggles.canted_ads);
         let want_wire = self.cheat_toggles.chams_wireframe;
