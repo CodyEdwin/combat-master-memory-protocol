@@ -1093,7 +1093,12 @@ impl Chams {
         }
         self.last_lobby_tick = self.ticks;
         let text = std::fs::read_to_string(crate::lobby::CONTROL_PATH).unwrap_or_default();
-        let rules = crate::lobby::LobbyRules::parse(&text);
+        let mut rules = crate::lobby::LobbyRules::parse(&text);
+        // The in-game XP page's BOT DIFFICULTY row wins over the control file's
+        // `bot_difficulty`, so the GUI value is the one that reaches the game.
+        if let Some(d) = crate::cheats::read_bot_difficulty() {
+            rules.bots_difficulty = d;
+        }
         self.lobby_active = true;
         let Some(target) = self.find_creation_data() else {
             log_once(

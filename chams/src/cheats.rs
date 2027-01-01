@@ -6,6 +6,22 @@ pub const PATH_CANTED_ADS: &str = "/tmp/cmaim_canted_ads";
 pub const PATH_CHAMS_WIREFRAME: &str = "/tmp/cmaim_chams_wireframe";
 pub const PATH_XP_MULT_ENABLED: &str = "/tmp/cmaim_xp_mult_enabled";
 pub const PATH_XP_MULT: &str = "/tmp/cmaim_xp_mult";
+pub const PATH_BOT_DIFFICULTY: &str = "/tmp/cmaim_bot_difficulty";
+
+/// Read the bot difficulty the in-game XP page wrote, clamped to `1..=5`.
+/// Returns `None` when the file is absent (the lobby control file then wins),
+/// so the menu is the only override.
+pub fn read_bot_difficulty() -> Option<u8> {
+    let d = fs::read_to_string(PATH_BOT_DIFFICULTY)
+        .ok()?
+        .trim()
+        .parse::<u8>()
+        .ok()?;
+    Some(d.clamp(
+        crate::lobby::MIN_BOTS_DIFFICULTY,
+        crate::lobby::MAX_BOTS_DIFFICULTY,
+    ))
+}
 
 /// Reads a float control file, falling back when missing/garbage.
 fn read_f32_file(path: &str, default: f32) -> f32 {

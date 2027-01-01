@@ -23,6 +23,7 @@ pub const PATH_AIM_DEBUG: &str = "/tmp/cmaim_aim_debug";
 pub const PATH_CHAMS_WIREFRAME: &str = "/tmp/cmaim_chams_wireframe";
 pub const PATH_XP_MULT_ENABLED: &str = "/tmp/cmaim_xp_mult_enabled";
 pub const PATH_XP_MULT: &str = "/tmp/cmaim_xp_mult";
+pub const PATH_BOT_DIFFICULTY: &str = "/tmp/cmaim_bot_difficulty";
 
 /// XP (score) multiplier ladder the left/right adjust steps through.
 pub const XP_MULT_LADDER: &[f32] = &[1.0, 2.0, 5.0, 10.0, 25.0, 50.0, 100.0];
@@ -31,6 +32,10 @@ pub const MAX_XP_MULT: f32 = 100.0;
 pub const DEFAULT_XP_MULT: f32 = 10.0;
 /// Off by default so a session that never opens the XP page behaves as before.
 pub const DEFAULT_XP_MULT_ENABLED: bool = false;
+/// Bot difficulty the host rule writes: 1..=5 (the game's own selector range).
+pub const MIN_BOT_DIFFICULTY: u8 = 1;
+pub const MAX_BOT_DIFFICULTY: u8 = 5;
+pub const DEFAULT_BOT_DIFFICULTY: u8 = 2;
 
 pub const DEFAULT_AIM_PRESET: u8 = 2;
 pub const AIM_PRESETS: [&str; 5] = ["HEAD", "NECK", "CHEST", "STOMACH", "LEGS"];
@@ -85,6 +90,8 @@ pub struct Settings {
     pub xp_mult_enabled: bool,
     /// The multiplier value written to the award system, in `XP_MULT_LADDER`.
     pub xp_mult: f32,
+    /// Host-lobby bot difficulty, 1..=5.
+    pub bot_difficulty: u8,
 }
 
 impl Default for Settings {
@@ -102,6 +109,7 @@ impl Default for Settings {
             chams_wireframe: false,
             xp_mult_enabled: DEFAULT_XP_MULT_ENABLED,
             xp_mult: DEFAULT_XP_MULT,
+            bot_difficulty: DEFAULT_BOT_DIFFICULTY,
         }
     }
 }
@@ -178,6 +186,11 @@ impl Settings {
             chams_wireframe: read_toggle(PATH_CHAMS_WIREFRAME, false),
             xp_mult_enabled: read_toggle(PATH_XP_MULT_ENABLED, DEFAULT_XP_MULT_ENABLED),
             xp_mult: read_f32(PATH_XP_MULT, DEFAULT_XP_MULT).clamp(0.0, MAX_XP_MULT),
+            bot_difficulty: fs::read_to_string(PATH_BOT_DIFFICULTY)
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(DEFAULT_BOT_DIFFICULTY)
+                .clamp(MIN_BOT_DIFFICULTY, MAX_BOT_DIFFICULTY),
         }
     }
 
@@ -202,6 +215,7 @@ impl Settings {
     pub fn save_xp(&self) {
         write_toggle(PATH_XP_MULT_ENABLED, self.xp_mult_enabled);
         write_f32(PATH_XP_MULT, self.xp_mult);
+        write_control(PATH_BOT_DIFFICULTY, &format!("{}\n", self.bot_difficulty));
     }
 
     pub fn reset_to_defaults(&mut self) {
@@ -220,6 +234,15 @@ pub fn step_xp_mult(current: f32, dir: i32) -> f32 {
         .position(|v| (v - current).abs() < 0.001)
         .unwrap_or(0) as i32;
     XP_MULT_LADDER[((idx + dir).rem_euclid(n)) as usize]
+}
+
+/// Step the bot difficulty 1..=5, wrapping at both ends.
+pub fn step_bot_difficulty(current: u8, dir: i32) -> u8 {
+    let lo = MIN_BOT_DIFFICULTY as i32;
+    let hi = MAX_BOT_DIFFICULTY as i32;
+    let span = hi - lo + 1;
+    let cur = (current as i32).clamp(lo, hi);
+    (lo + (cur - lo + dir).rem_euclid(span)) as u8
 }
 
 pub fn adjust_f32(value: f32, delta: f32, min: f32, max: f32) -> f32 {
@@ -284,7 +307,7 @@ impl Menu {
             Page::Main => 4,
             Page::Aimbot => 7,
             Page::Chams => 3,
-            Page::Xp => 2,
+            Page::Xp => 3,
             Page::System => 4,
         }
     }
@@ -369,6 +392,10 @@ impl Menu {
                 Row {
                     label: "MULTIPLIER VALUE",
                     value: format!("x{:.0}", s.xp_mult),
+                },
+                Row {
+                    label: "BOT DIFFICULTY",
+                    value: format!("{}", s.bot_difficulty),
                 },
             ],
             Page::System => vec![
@@ -491,6 +518,7 @@ impl Menu {
                 match sel {
                     0 if dir != 0 => s.xp_mult_enabled = !s.xp_mult_enabled,
                     1 if dir != 0 => s.xp_mult = step_xp_mult(s.xp_mult, dir),
+                    2 if dir != 0 => s.bot_difficulty = step_bot_difficulty(s.bot_difficulty, dir),
                     _ => {}
                 }
                 s.save_xp();
@@ -732,10 +760,11 @@ mod tests {
             ..Default::default()
         };
         let rows = m.rows();
-        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].label, "XP MULTIPLIER");
         assert_eq!(rows[0].value, "OFF");
         assert_eq!(rows[1].label, "MULTIPLIER VALUE");
+        assert_eq!(rows[2].label, "BOT DIFFICULTY");
         // Row 0 toggles on select.
         m.handle(Action::Select);
         assert!(m.settings.xp_mult_enabled);
@@ -745,6 +774,16 @@ mod tests {
         m.handle(Action::Right);
         assert_eq!(m.settings.xp_mult, 25.0);
         assert_eq!(m.rows()[1].value, "x25");
+        // Row 2 steps the bot difficulty 1..=5 with left/right.
+        m.handle(Action::Down);
+        m.handle(Action::Right);
+        assert_eq!(m.settings.bot_difficulty, 3);
+        assert_eq!(m.rows()[2].value, "3");
+        m.handle(Action::Left);
+        m.handle(Action::Left);
+        assert_eq!(m.settings.bot_difficulty, 1);
+        m.handle(Action::Left);
+        assert_eq!(m.settings.bot_difficulty, 5, "the ladder wraps at 5");
     }
 
     #[test]

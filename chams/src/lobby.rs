@@ -52,8 +52,10 @@ pub const SNAPSHOT_LEN: usize = 0x50;
 pub const MIN_MAX_PLAYERS: u8 = 2;
 /// Upper clamp for the byte `MaxPlayers` field.
 pub const MAX_MAX_PLAYERS: u8 = 16;
-/// `BotsDifficulty` is a byte; live lobbies read `2`.
-pub const MAX_BOTS_DIFFICULTY: u8 = 3;
+/// `BotsDifficulty` is a byte; live lobbies read `2`. The game's own difficulty
+/// selector offers 1..=5, so the host rule accepts the full range.
+pub const MIN_BOTS_DIFFICULTY: u8 = 1;
+pub const MAX_BOTS_DIFFICULTY: u8 = 5;
 /// `MatchDuration` is a 4-byte enum index (live value `1`).
 pub const MAX_MATCH_DURATION: i32 = 7;
 /// Score multiplier bounds. Live default is `1.0`.
@@ -202,7 +204,7 @@ impl LobbySnapshot {
     /// fails this.
     pub fn is_plausible(&self) -> bool {
         (MIN_MAX_PLAYERS..=MAX_MAX_PLAYERS).contains(&self.max_players)
-            && (0..=MAX_BOTS_DIFFICULTY).contains(&self.bots_difficulty)
+            && (MIN_BOTS_DIFFICULTY..=MAX_BOTS_DIFFICULTY).contains(&self.bots_difficulty)
             && (0..=MAX_MATCH_DURATION).contains(&self.match_duration)
             && self.score_multiplier.is_finite()
             && self.score_multiplier >= 0.0
@@ -357,7 +359,9 @@ impl LobbyRules {
             max_players: self.max_players.clamp(MIN_MAX_PLAYERS, MAX_MAX_PLAYERS),
             match_duration: self.match_duration.clamp(0, MAX_MATCH_DURATION),
             bots_enabled: self.bots_enabled,
-            bots_difficulty: self.bots_difficulty.min(MAX_BOTS_DIFFICULTY),
+            bots_difficulty: self
+                .bots_difficulty
+                .clamp(MIN_BOTS_DIFFICULTY, MAX_BOTS_DIFFICULTY),
             score_multiplier: mult,
             free_run: self.free_run,
             disable_player_marker: self.disable_player_marker,
@@ -685,7 +689,7 @@ mod tests {
             FieldWrite {
                 field: "BotsDifficulty",
                 offset: OFF_BOTS_DIFFICULTY,
-                value: WriteValue::U8(0),
+                value: WriteValue::U8(MIN_BOTS_DIFFICULTY),
             }
         );
         assert_eq!(
