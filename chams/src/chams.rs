@@ -169,6 +169,26 @@ const ENV_LAYER_NAMES: &[&str] = &[
 ];
 const FALLBACK_ENV_MASK: i32 = 0x8181_0001u32 as i32;
 
+/// Live world-space skeleton points for one character, read from the
+/// `SkinnedMeshRenderer` bone array. These follow the current animation frame
+/// (crouch, prone, slide, jump), unlike `Renderer.bounds` which is a cached
+/// local-space AABB that does not.
+#[derive(Clone, Copy, Default)]
+pub struct BonePoints {
+    pub head: Option<[f32; 3]>,
+    pub neck: Option<[f32; 3]>,
+    pub chest: Option<[f32; 3]>,
+    pub hips: Option<[f32; 3]>,
+    /// Lowest bone in the skeleton (foot/toe). Anchors the ESP box bottom on
+    /// the real rendered model rather than a guessed offset below the hips.
+    pub lowest: Option<[f32; 3]>,
+    /// True when a bone matched by name (Head/Neck/Spine/Hips). Weapons and
+    /// props have skinned bones too but never these names, so this is what
+    /// separates a character body skeleton from a gun.
+    pub named: bool,
+    pub valid: bool,
+}
+
 /// Resolved classes, methods and materials used by the main-thread frame loop.
 pub struct Chams {
     api: Api,
@@ -186,6 +206,13 @@ pub struct Chams {
     /// The visible character models/weapons are NOT children of PlayerRoot's
     /// GameObject; they are located by matching renderer world positions to
     /// PlayerRoot positions.
+    /// UnityEngine.SkinnedMeshRenderer bone accessors. `get_bones` returns a
+    /// `Transform[]` whose world positions are the *animated* skeleton, i.e. the
+    /// real model pose (crouch/prone/slide follow the animation). This is the
+    /// only source that tracks posture; `Renderer.bounds` is a static local AABB.
+    smr_get_bones: *mut c_void,
+    /// UnityEngine.Transform.get_name / Object.get_name for bone identification.
+    transform_get_name: *mut c_void,
     resources_find_all: *mut c_void,
     bounds_getter: *mut c_void,
     comp_get_transform: *mut c_void,
@@ -331,6 +358,15 @@ impl Chams {
         } else {
             api.method(smr_cls, "get_sharedMesh", 0)
         };
+        // Real skeleton access: SkinnedMeshRenderer.bones gives the live array
+        // of bone Transforms, so a bone's world position is its Transform
+        // position. This follows animation (crouch/prone/slide/jump) unlike
+        // Renderer.bounds, which is a cached local AABB that does not.
+        let smr_get_bones = if smr_cls.is_null() {
+            std::ptr::null_mut()
+        } else {
+            api.method(smr_cls, "get_bones", 0)
+        };
         let mesh_filter_cls = api.find_class(images, core, "UnityEngine", "MeshFilter");
         let mf_get_shared_mesh = if mesh_filter_cls.is_null() {
             std::ptr::null_mut()
@@ -398,6 +434,9 @@ impl Chams {
         let transform_get_forward = api.method(transform_cls, "get_forward", 0);
         let transform_get_right = api.method(transform_cls, "get_right", 0);
         let transform_get_up = api.method(transform_cls, "get_up", 0);
+        // Component.get_name is inherited from UnityEngine.Object; used to
+        // identify skeleton bones (head/neck/spine) once the bone array is read.
+        let transform_get_name = api.method(transform_cls, "get_name", 0);
         let layer_mask_cls = api.find_class(images, core, "UnityEngine", "LayerMask");
         let layer_to_name = api.method(layer_mask_cls, "LayerToName", 1);
         // Linecast(Vector3 start, Vector3 end, int layerMask, QueryTriggerInteraction)
@@ -415,6 +454,19 @@ impl Chams {
         ] {
             if ptr.is_null() {
                 return Err(format!("method lookup failed: {label}"));
+            }
+        }
+        // Skeleton accessors are additive: log when absent so a game build that
+        // strips them degrades to the old bounds path instead of failing startup.
+        for (label, ptr) in [
+            ("SkinnedMeshRenderer.get_bones", smr_get_bones),
+            ("Transform.get_name", transform_get_name),
+        ] {
+            if ptr.is_null() {
+                crate::log::log_once(
+                    "bone-method-missing",
+                    &format!("bone method lookup failed: {label} (bones unavailable)"),
+                );
             }
         }
         let renderer_type = (api.type_get_object)((api.class_get_type)(renderer_cls));
@@ -449,6 +501,7 @@ impl Chams {
             set_shared_materials,
             resources_find_all,
             bounds_getter,
+            smr_get_bones,
             comp_get_transform,
             comp_get_game_object,
             go_get_layer,
@@ -456,6 +509,7 @@ impl Chams {
             transform_get_forward,
             transform_get_right,
             transform_get_up,
+            transform_get_name,
             all_renderers: Vec::new(),
             renderers_array_handle: std::ptr::null_mut(),
             old_renderers_array_handle: std::ptr::null_mut(),
@@ -1396,6 +1450,133 @@ impl Chams {
     /// Publish each player's actual rendered body vertical bounds (world Y
     /// min/max) so the external aimbot can adapt to crouching/prone/jumping
     /// characters instead of using a fixed standing aim height.
+    /// Read the live bone Transforms of a skinned character renderer and return
+    /// the world positions of the bones we aim at, keyed by role.
+    ///
+    /// `SkinnedMeshRenderer.bones` is the runtime skeleton: each entry is the
+    /// bone Transform whose `get_position()` is that bone's world position for
+    /// the current animation frame. This follows crouch/prone/slide/jump,
+    /// unlike `Renderer.bounds` (a cached local-space AABB that does not).
+    ///
+    /// Returns `None` when the renderer is not a SkinnedMeshRenderer, has no
+    /// bones, or the accessors were unavailable at startup.
+    unsafe fn skinned_bone_points(&self, renderer: *mut c_void) -> Option<BonePoints> {
+        if renderer.is_null() || self.smr_get_bones.is_null() {
+            return None;
+        }
+        // Only SkinnedMeshRenderer has bones; MeshRenderer.get_bones would be
+        // a different (absent) method, so guard on the concrete class name.
+        if !object_class_name(renderer).contains("SkinnedMeshRenderer") {
+            return None;
+        }
+        let bones_arr = self.invoke0(self.smr_get_bones, renderer);
+        if bones_arr.is_null() {
+            return None;
+        }
+        let len = *((bones_arr as *const u8).add(OFF_ARRAY_LEN) as *const i32);
+        if !(1..=512).contains(&len) {
+            return None;
+        }
+        let mut out = BonePoints::default();
+        let mut lowest_y = f32::INFINITY;
+        let mut highest_y = f32::NEG_INFINITY;
+        let mut lowest_pt: Option<[f32; 3]> = None;
+        let mut highest_pt: Option<[f32; 3]> = None;
+        let mut sample_names: Vec<String> = Vec::new();
+        let mut named = 0u32;
+        let mut humanoid = false;
+        for i in 0..len as usize {
+            let bone = *((bones_arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
+            if bone.is_null() || !is_alive(bone) {
+                continue;
+            }
+            let pb = self.invoke0(self.transform_get_position, bone);
+            if pb.is_null() {
+                continue;
+            }
+            let mut p = [0f32; 3];
+            std::ptr::copy_nonoverlapping(
+                (pb as *const u8).add(0x10),
+                p.as_mut_ptr() as *mut u8,
+                12,
+            );
+            if !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if p[1] < lowest_y {
+                lowest_pt = Some(p);
+            }
+            if p[1] > highest_y {
+                highest_pt = Some(p);
+            }
+            lowest_y = lowest_y.min(p[1]);
+            highest_y = highest_y.max(p[1]);
+            // Identify bones by name so the aim point is anatomical rather than
+            // a guessed fraction of the span. Names are the Unity humanoid-ish
+            // skeleton: Head / Neck / Spine / Hips / Chest.
+            let nm = if self.transform_get_name.is_null() {
+                None
+            } else {
+                let s = self.invoke0(self.transform_get_name, bone);
+                if s.is_null() {
+                    None
+                } else {
+                    crate::api::read_managed_string(s)
+                }
+            };
+            if let Some(name) = nm {
+                if sample_names.len() < 24 {
+                    sample_names.push(name.clone());
+                }
+                let lower = name.to_ascii_lowercase();
+                named += 1;
+                if lower.contains("head") && out.head.is_none() {
+                    out.head = Some(p);
+                    humanoid = true;
+                } else if lower.contains("neck") && out.neck.is_none() {
+                    out.neck = Some(p);
+                    humanoid = true;
+                } else if lower.contains("spine") && out.chest.is_none() {
+                    out.chest = Some(p);
+                    humanoid = true;
+                } else if (lower.contains("hip") || lower.contains("pelvis")) && out.hips.is_none()
+                {
+                    out.hips = Some(p);
+                    humanoid = true;
+                }
+            }
+        }
+        if named == 0 || !lowest_y.is_finite() || !highest_y.is_finite() {
+            crate::log::log_once(
+                "bone-nonamed",
+                &format!(
+                    "no bones named: len={len} named={named} lowest={lowest_y} highest={highest_y} sample={:?}",
+                    sample_names
+                ),
+            );
+            return None;
+        }
+        // Fall back to the highest/lowest real bone when no name matched, so a
+        // skeleton with different naming still yields a usable point. Use the
+        // real bone position, never a fabricated x/z of zero.
+        if out.head.is_none() {
+            crate::log::log_once(
+                "bone-unmatched-names",
+                &format!("no head bone matched; skeleton names={sample_names:?}"),
+            );
+            out.head = highest_pt;
+        }
+        if out.hips.is_none() {
+            out.hips = lowest_pt;
+        }
+        out.lowest = lowest_pt;
+        // Only a humanoid-named skeleton counts; a skinned weapon has names
+        // (Base_Weapon/Trigger/Barrel/Mag) but never head/neck/spine/hip.
+        out.named = humanoid;
+        out.valid = true;
+        Some(out)
+    }
+
     unsafe fn publish_player_bounds(&self) {
         let players = self.read_players();
         let mut body = String::new();
@@ -1459,6 +1640,49 @@ impl Chams {
                     "bounds {:x} {:.4} {:.4}\n",
                     p as usize, ymin, ymax
                 ));
+            }
+            // Live skeleton points (follow the current animation frame, so they
+            // track crouch/prone/slide/jump). Published per player as
+            // `bone <hex root> <head|neck|chest|hips> <x> <y> <z>`; cmaim prefers
+            // these over the cached-AABB `bounds` span whenever present.
+            for &r in rs {
+                if !is_alive(r) {
+                    continue;
+                }
+                // Weapons are skinned too and their bones are named Base_Weapon,
+                // Trigger, Barrel, Mag... Filter to the character body layers
+                // (Player=14, PlayerRagdoll=15) so we read the humanoid skeleton.
+                let layer = self
+                    .renderer_layers
+                    .get(&(r as usize))
+                    .copied()
+                    .unwrap_or(15);
+                if layer != 14 && layer != 15 {
+                    continue;
+                }
+                let Some(bp) = self.skinned_bone_points(r) else {
+                    continue;
+                };
+                // Reject skinned weapons/props: only a humanoid skeleton has
+                // head/neck/spine/hip names.
+                if !bp.named {
+                    continue;
+                }
+                for (role, pt) in [
+                    ("head", bp.head),
+                    ("neck", bp.neck),
+                    ("chest", bp.chest),
+                    ("hips", bp.hips),
+                    ("lowest", bp.lowest),
+                ] {
+                    if let Some(pt) = pt {
+                        body.push_str(&format!(
+                            "bone {:x} {} {:.4} {:.4} {:.4}\n",
+                            p as usize, role, pt[0], pt[1], pt[2]
+                        ));
+                    }
+                }
+                break;
             }
         }
         if !body.is_empty() {

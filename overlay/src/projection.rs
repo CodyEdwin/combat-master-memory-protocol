@@ -6,7 +6,7 @@
 //! pinhole model: horizontal FOV is derived from the vertical FOV (`_lastCameraFov`,
 //! default 60) and the screen aspect ratio.
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,

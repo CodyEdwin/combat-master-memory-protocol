@@ -263,6 +263,66 @@ fn parse_player_bounds(text: &str) -> PlayerPositionsBounds {
 
 type PlayerPositionsBounds = std::collections::HashMap<u64, (f32, f32)>;
 
+/// A player's live skeleton points in world space, from chams `bone` lines.
+#[derive(Clone, Copy, Default)]
+struct BoneSet {
+    head: Option<Vec3>,
+    neck: Option<Vec3>,
+    chest: Option<Vec3>,
+    hips: Option<Vec3>,
+    /// Lowest bone in the skeleton (foot/toe); anchors the ESP box bottom on
+    /// the real model instead of a guessed offset below the hips.
+    lowest: Option<Vec3>,
+}
+
+impl BoneSet {
+    fn any(&self) -> bool {
+        self.head.is_some()
+            || self.neck.is_some()
+            || self.chest.is_some()
+            || self.hips.is_some()
+            || self.lowest.is_some()
+    }
+}
+
+type PlayerBones = std::collections::HashMap<u64, BoneSet>;
+
+/// Parse chams `bone <hex root> <role> <x> <y> <z>` lines published alongside
+/// the bounds file. Unknown roles and non-finite points are dropped.
+fn parse_player_bones(text: &str) -> PlayerBones {
+    let mut out: PlayerBones = std::collections::HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 6 || parts[0] != "bone" {
+            continue;
+        }
+        let Ok(root) = u64::from_str_radix(parts[1], 16) else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(z)) = (
+            parts[3].parse::<f32>(),
+            parts[4].parse::<f32>(),
+            parts[5].parse::<f32>(),
+        ) else {
+            continue;
+        };
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            continue;
+        }
+        let p = Vec3::new(x, y, z);
+        let entry = out.entry(root).or_default();
+        match parts[2] {
+            "head" => entry.head = Some(p),
+            "neck" => entry.neck = Some(p),
+            "chest" => entry.chest = Some(p),
+            "hips" => entry.hips = Some(p),
+            "lowest" => entry.lowest = Some(p),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn read_player_bounds_file() -> Option<PlayerPositionsBounds> {
     let path = "/tmp/cm_player_bounds.txt";
     let meta = fs::metadata(path).ok()?;
@@ -271,6 +331,36 @@ fn read_player_bounds_file() -> Option<PlayerPositionsBounds> {
     }
     let text = fs::read_to_string(path).ok()?;
     Some(parse_player_bounds(&text))
+}
+
+fn apply_player_bones(players: &mut [PlayerTarget], bones: Option<&PlayerBones>) {
+    let Some(map) = bones else {
+        return;
+    };
+    for p in players.iter_mut() {
+        if let Some(&set) = map.get(&p.root) {
+            if set.any() {
+                p.bones = set;
+                // ESP box from the same skeleton: bottom at the hips bone,
+                // top at the head bone, so the rectangle tracks the visible
+                // model instead of a fixed standing height.
+                if let (Some(head), Some(hips)) = (set.head, set.hips) {
+                    p.head = head;
+                    p.feet = Vec3::new(hips.x, hips.y, hips.z);
+                }
+            }
+        }
+    }
+}
+
+fn read_player_bones_file() -> Option<PlayerBones> {
+    let path = "/tmp/cm_player_bounds.txt";
+    let meta = fs::metadata(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    Some(parse_player_bones(&text))
 }
 
 fn apply_player_bounds(players: &mut [PlayerTarget], bounds: Option<&PlayerPositionsBounds>) {
@@ -341,9 +431,44 @@ fn adaptive_aim_y(feet_y: f32, area: AimArea, bounds: Option<(f32, f32)>) -> f32
 /// standing height.
 fn apply_aim_height(players: &mut [PlayerTarget], area: AimArea) {
     for p in players.iter_mut() {
-        let y = adaptive_aim_y(p.feet.y, area, p.bounds);
-        p.aim = Vec3::new(p.feet.x, y, p.feet.z);
+        // When live skeleton points are available, derive BOTH the aim point
+        // and the ESP box from them, so the box hugs the visible model and the
+        // aim point lands on the chosen anatomy. Without bones we fall back to
+        // the old renderer-bounds/fixed-height path.
+        if p.bones.any() {
+            let head_top = p.bones.head.or(p.bones.neck);
+            // Box bottom: the real lowest bone (foot/toe) when published, else
+            // the measured PlayerRoot feet position.
+            let feet_y = p.bones.lowest.map(|b| b.y).unwrap_or(p.feet.y);
+            if let Some(h) = head_top {
+                p.head = h;
+            }
+            let base_y = feet_y;
+            p.feet = Vec3::new(p.pos.x, base_y, p.pos.z);
+        }
+        // Prefer the live skeleton when chams published it: bone positions are
+        // animation-accurate (they follow crouch/prone/slide/jump), whereas the
+        // renderer bounds span is a cached local-space AABB that does not.
+        if let Some(pt) = bone_aim_point(&p.bones, area) {
+            p.aim = pt;
+        } else {
+            let y = adaptive_aim_y(p.feet.y, area, p.bounds);
+            p.aim = Vec3::new(p.feet.x, y, p.feet.z);
+        }
     }
+}
+
+/// Pick the aim point from live skeleton bones for the chosen anatomical area.
+/// Returns `None` when no usable bone was published so the caller can fall back.
+fn bone_aim_point(bones: &BoneSet, area: AimArea) -> Option<Vec3> {
+    let pick = match area {
+        AimArea::Head => bones.head.or(bones.neck),
+        AimArea::Neck => bones.neck.or(bones.head),
+        AimArea::Chest => bones.chest.or(bones.neck).or(bones.head),
+        AimArea::Stomach => bones.chest.or(bones.neck).or(bones.head),
+        AimArea::Legs => bones.hips.or(bones.chest),
+    };
+    pick.filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
 }
 
 /// Parse the chams `/tmp/cm_camera_state.txt` (`pos/fwd/up/right/fov`) into
@@ -567,6 +692,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             feet: Vec3::new(pos[0], feet_y, pos[2]),
             aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
             bounds: None,
+            bones: BoneSet::default(),
             ads,
             want_ads,
             want_canted_ads,
@@ -590,6 +716,11 @@ struct PlayerTarget {
     aim: Vec3,
     /// Actual rendered body vertical bounds (world Y min/max) from chams.
     bounds: Option<(f32, f32)>,
+    /// All live skeleton points (head/neck/chest/hips) in world space, read
+    /// from the chams `SkinnedMeshRenderer` bone array. These follow the
+    /// current animation frame (crouch/prone/slide/jump), unlike `bounds` which
+    /// is a cached local-space AABB that does not.
+    bones: BoneSet,
     /// Local camera ADS 0..1 (only meaningful on the local player).
     ads: f32,
     /// PlayerArming.IsWantAdsInput: normal ADS trigger/key held.
@@ -1075,6 +1206,8 @@ fn main() {
         apply_actual_positions(&mut players);
         let bounds = read_player_bounds_file();
         apply_player_bounds(&mut players, bounds.as_ref());
+        let bones = read_player_bones_file();
+        apply_player_bones(&mut players, bones.as_ref());
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame
@@ -1494,5 +1627,76 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&0x7f8da57312a0), Some(&(0.1, 1.85)));
         assert_eq!(map.get(&0x7f8d8f002d30), Some(&(0.2, 1.4)));
+    }
+
+    #[test]
+    fn parses_bone_points_and_skips_bad_lines() {
+        let text = concat!(
+            "bone 7f8da57312a0 head -1.5000 1.8500 2.2500\n",
+            "bone 7f8da57312a0 chest -1.5000 1.2000 2.2500\n",
+            "bone 7f8da57312a0 lowest -1.5000 0.0200 2.2500\n",
+            "bounds 7f8da57312a0 0.1 1.85\n",
+            "bone zz head 0 1 0\n",
+            "bone 7f8da57312a0 head 1 2\n",
+            "bone 7f8da57312a0 ear 1 2 3\n",
+            "bone 7f8da57312a0 head 1 NaN 3\n"
+        );
+        let map = parse_player_bones(text);
+        let set = map.get(&0x7f8da57312a0).expect("player entry");
+        assert_eq!(set.head, Some(Vec3::new(-1.5, 1.85, 2.25)));
+        assert_eq!(set.chest, Some(Vec3::new(-1.5, 1.2, 2.25)));
+        assert_eq!(set.lowest, Some(Vec3::new(-1.5, 0.02, 2.25)));
+        assert_eq!(set.neck, None);
+        assert_eq!(set.hips, None);
+    }
+
+    #[test]
+    fn bone_aim_point_picks_the_requested_anatomy() {
+        let bones = BoneSet {
+            head: Some(Vec3::new(0.0, 1.85, 0.0)),
+            neck: Some(Vec3::new(0.0, 1.60, 0.0)),
+            chest: Some(Vec3::new(0.0, 1.20, 0.0)),
+            hips: Some(Vec3::new(0.0, 0.98, 0.0)),
+            lowest: Some(Vec3::new(0.0, 0.02, 0.0)),
+        };
+        assert_eq!(bone_aim_point(&bones, AimArea::Head).unwrap().y, 1.85);
+        assert_eq!(bone_aim_point(&bones, AimArea::Neck).unwrap().y, 1.60);
+        assert_eq!(bone_aim_point(&bones, AimArea::Chest).unwrap().y, 1.20);
+        assert_eq!(bone_aim_point(&bones, AimArea::Legs).unwrap().y, 0.98);
+    }
+
+    #[test]
+    fn bone_aim_point_falls_back_and_rejects_non_finite() {
+        // No head published: Head area falls back to the neck.
+        let neck_only = BoneSet {
+            neck: Some(Vec3::new(1.0, 1.60, 2.0)),
+            ..BoneSet::default()
+        };
+        assert!(neck_only.any());
+        assert_eq!(
+            bone_aim_point(&neck_only, AimArea::Head),
+            Some(Vec3::new(1.0, 1.60, 2.0))
+        );
+        // Nothing published at all -> None so the caller uses the bounds path.
+        assert_eq!(bone_aim_point(&BoneSet::default(), AimArea::Chest), None);
+        // A non-finite bone must not be used as an aim point.
+        let bad = BoneSet {
+            head: Some(Vec3::new(f32::NAN, 1.85, 0.0)),
+            ..BoneSet::default()
+        };
+        assert_eq!(bone_aim_point(&bad, AimArea::Head), None);
+    }
+
+    #[test]
+    fn bone_aim_point_never_uses_fabricated_zero_xz() {
+        // Regression: an earlier fallback invented x/z = 0 for players whose
+        // skeleton names did not match, which aimed at the world origin.
+        let bones = BoneSet {
+            head: Some(Vec3::new(-12.5, 1.9, 7.25)),
+            ..BoneSet::default()
+        };
+        let p = bone_aim_point(&bones, AimArea::Head).unwrap();
+        assert_eq!(p, Vec3::new(-12.5, 1.9, 7.25));
+        assert!(p.x != 0.0 && p.z != 0.0);
     }
 }
