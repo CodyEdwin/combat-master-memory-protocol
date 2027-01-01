@@ -23,6 +23,7 @@ mod aim;
 mod gamepad;
 mod menu;
 mod radar;
+mod wallbang;
 mod x11;
 mod xplobby;
 
@@ -65,6 +66,11 @@ const XP_LOBBY_PATH: &str = "/tmp/cmaim_xp_lobby";
 const AIM_PRESET_PATH: &str = "/tmp/cmaim_aim_preset";
 const SILENT_TARGET_PATH: &str = "/tmp/cm_silent_target.txt";
 const SILENT_TARGET_TMP: &str = "/tmp/cm_silent_target.tmp";
+/// Target visibility policy: `visible` (default, in-sight targets only) vs
+/// `allow-occluded` (engage occluded targets too).
+const TARGET_VISIBILITY_PATH: &str = "/tmp/cmaim_target_visibility";
+/// Measurement log written by the wallbang shot probe.
+const PROBE_LOG_PATH: &str = "/tmp/cmaim_wallbang.log";
 
 const RADAR_X: i32 = 20;
 const RADAR_Y: i32 = 20;
@@ -162,9 +168,13 @@ fn target_debug(cam: &Camera, t: &PlayerTarget) -> TargetDebug {
     }
 }
 
-fn build_candidates(targets: &[PlayerTarget]) -> Vec<aim::AimCandidate> {
+fn build_candidates(
+    targets: &[PlayerTarget],
+    policy: wallbang::TargetPolicy,
+) -> Vec<aim::AimCandidate> {
     targets
         .iter()
+        .filter(|t| t.is_local || policy.allows(wallbang::Visibility::from_flag(t.visible)))
         .map(|t| aim::AimCandidate {
             id: t.root,
             aim: t.aim,
@@ -174,10 +184,21 @@ fn build_candidates(targets: &[PlayerTarget]) -> Vec<aim::AimCandidate> {
         .collect()
 }
 
+/// Which targets the aimbot may engage (`/tmp/cmaim_target_visibility`).
+///
+/// Default is [wallbang::TargetPolicy::VisibleOnly]: the live measurement
+/// showed shots at an occluded enemy deal no damage, so by default the aimbot
+/// only engages targets CHAMS reports as in sight. Set the control file to
+/// `allow-occluded` to restore the old engage-anything behaviour.
+fn read_target_policy() -> wallbang::TargetPolicy {
+    let text = fs::read_to_string(TARGET_VISIBILITY_PATH).ok();
+    wallbang::TargetPolicy::parse(text.as_deref(), wallbang::TargetPolicy::VisibleOnly)
+}
+
 /// Fill preview info (best/next candidate) when the aimbot is not running.
 fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug) {
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let candidates = build_candidates(targets);
+    let candidates = build_candidates(targets, read_target_policy());
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.fov = fov;
     debug.engaged = false;
@@ -286,6 +307,24 @@ impl BoneSet {
 }
 
 type PlayerBones = std::collections::HashMap<u64, BoneSet>;
+type PlayerVisibility = std::collections::HashMap<u64, bool>;
+
+/// Parse chams `vis <hex root> <0|1>` lines: 1 when any body renderer is in
+/// line of sight from the local camera, 0 when the body is fully occluded.
+fn parse_player_visibility(text: &str) -> PlayerVisibility {
+    let mut out: PlayerVisibility = std::collections::HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 || parts[0] != "vis" {
+            continue;
+        }
+        let Ok(root) = u64::from_str_radix(parts[1], 16) else {
+            continue;
+        };
+        out.insert(root, parts[2] == "1");
+    }
+    out
+}
 
 /// Parse chams `bone <hex root> <role> <x> <y> <z>` lines published alongside
 /// the bounds file. Unknown roles and non-finite points are dropped.
@@ -361,6 +400,28 @@ fn read_player_bones_file() -> Option<PlayerBones> {
     }
     let text = fs::read_to_string(path).ok()?;
     Some(parse_player_bones(&text))
+}
+
+fn read_player_visibility_file() -> Option<PlayerVisibility> {
+    let path = "/tmp/cm_player_bounds.txt";
+    let meta = fs::metadata(path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    Some(parse_player_visibility(&text))
+}
+
+fn apply_player_visibility(players: &mut [PlayerTarget], vis: Option<&PlayerVisibility>) {
+    let Some(map) = vis else {
+        for p in players.iter_mut() {
+            p.visible = None;
+        }
+        return;
+    };
+    for p in players.iter_mut() {
+        p.visible = map.get(&p.root).copied();
+    }
 }
 
 fn apply_player_bounds(players: &mut [PlayerTarget], bounds: Option<&PlayerPositionsBounds>) {
@@ -560,6 +621,23 @@ fn clear_silent_target() {
     let _ = fs::remove_file(SILENT_TARGET_PATH);
 }
 
+/// Append a finished shot-probe record to the wallbang measurement log.
+fn log_probe_record(rec: &wallbang::ProbeRecord) {
+    log_probe_line(&rec.line());
+}
+
+/// Append one raw line to the wallbang measurement log.
+fn log_probe_line(line: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(PROBE_LOG_PATH)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 fn read_f32(path: &str, default: f32) -> f32 {
     fs::read_to_string(path)
         .ok()
@@ -693,6 +771,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
             bounds: None,
             bones: BoneSet::default(),
+            visible: None,
             ads,
             want_ads,
             want_canted_ads,
@@ -725,6 +804,10 @@ struct PlayerTarget {
     ads: f32,
     /// PlayerArming.IsWantAdsInput: normal ADS trigger/key held.
     want_ads: bool,
+    /// True when ANY body renderer of this player is currently in line of
+    /// sight from the local camera (chams `vis` line). `None` means unknown
+    /// (chams did not publish a vis line for this player this tick).
+    visible: Option<bool>,
     /// PlayerArming.IsWantCantedAdsInput: canted ADS input held.
     want_canted_ads: bool,
     /// PlayerAutoFire._isWantFire: trigger/fire currently held.
@@ -968,7 +1051,7 @@ fn aim_step(
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
     let ads_engaged = aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted);
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let candidates = build_candidates(targets);
+    let candidates = build_candidates(targets, read_target_policy());
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.silent = silent;
     debug.trigger_held = trigger_held;
@@ -1192,6 +1275,12 @@ fn main() {
     let mut xp_prev_in_match = false;
     let mut xp_report_frames: u32 = 0;
     let mut xp_requeue_release = false;
+    // Wallbang measurement: one probe window per firing burst, plus a
+    // monotonic clock for burst durations.
+    let mut shot_probe = wallbang::ShotProbe::new();
+    let mut death_counter = wallbang::DeathCounter::new();
+    let wallbang_ms = Instant::now();
+    let mut wallbang_last_summary_ms: u64 = 0;
     loop {
         if !exists("/tmp/cmaim_enabled") {
             aim_lock = None;
@@ -1208,6 +1297,8 @@ fn main() {
         apply_player_bounds(&mut players, bounds.as_ref());
         let bones = read_player_bones_file();
         apply_player_bones(&mut players, bones.as_ref());
+        let vis = read_player_visibility_file();
+        apply_player_visibility(&mut players, vis.as_ref());
         if players.is_empty() {
             // Only rescan classes while idle (menu/results) if PlayerRoot static
             // fields are not initialized yet; scanning all classes every frame
@@ -1403,6 +1494,58 @@ fn main() {
             aim_lock = None;
             clear_silent_target();
             fill_aim_preview(&cam, &players, &mut aim_debug);
+        }
+        // Wallbang measurement: a burst at a target feeds that target's health
+        // and CHAMS visibility to the shot probe. When firing stops the window
+        // stays open for `wallbang::TAIL_MS` watching the same target's health,
+        // because server-authoritative damage lands a few frames late; the
+        // completed window is appended to /tmp/cmaim_wallbang.log.
+        {
+            let now_ms = wallbang_ms.elapsed().as_millis() as u64;
+            let sample_of = |p: &PlayerTarget| wallbang::ShotSample {
+                root: p.root,
+                hp: p.hp,
+                vis: wallbang::Visibility::from_flag(p.visible),
+            };
+            let firing = aim_dbg.is_some() && fire_held && aim_debug.engaged;
+            let firing_sample = if firing {
+                aim_debug
+                    .target
+                    .as_ref()
+                    .and_then(|t| players.iter().find(|p| p.root == t.root))
+                    .map(sample_of)
+            } else {
+                None
+            };
+            // Post-burst tail: keep watching whoever the open window belongs to.
+            let tail_sample = firing_sample
+                .as_ref()
+                .map(|s| s.root)
+                .or_else(|| shot_probe.pending_root());
+            let tracked = tail_sample
+                .and_then(|root| players.iter().find(|p| p.root == root))
+                .map(sample_of);
+            for rec in shot_probe.step(now_ms, firing_sample, tracked) {
+                log_probe_record(&rec);
+            }
+            // Background control: how often do enemies die while we are NOT
+            // shooting them? Bots kill each other, and one bullet is a kill, so
+            // a lone occluded "kill" only means something next to this rate.
+            let hp: Vec<(u64, i32)> = players
+                .iter()
+                .filter(|p| !p.is_local)
+                .map(|p| (p.root, p.hp))
+                .collect();
+            let fired_at = if firing {
+                aim_debug.target.as_ref().map(|t| t.root)
+            } else {
+                None
+            };
+            death_counter.step(now_ms, &hp, fired_at);
+            if now_ms.saturating_sub(wallbang_last_summary_ms) >= 30_000 {
+                wallbang_last_summary_ms = now_ms;
+                log_probe_line(&death_counter.summary_line());
+            }
         }
         let show_debug = menu::aim_debug_enabled();
         let (tgt_lines, tgt_key) = target_label(&aim_debug);
@@ -1627,6 +1770,124 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(&0x7f8da57312a0), Some(&(0.1, 1.85)));
         assert_eq!(map.get(&0x7f8d8f002d30), Some(&(0.2, 1.4)));
+    }
+
+    #[test]
+    fn parses_visibility_lines_and_skips_bad_ones() {
+        let text = concat!(
+            "vis 7f8da57312a0 1\n",
+            "vis 7f8d8f002d20 0\n",
+            "vis zz 1\n",
+            "vis 7f8d8f002d30\n",
+            "bounds 7f8da57312a0 0.1 1.85\n"
+        );
+        let map = parse_player_visibility(text);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&0x7f8da57312a0), Some(&true));
+        assert_eq!(map.get(&0x7f8d8f002d20), Some(&false));
+    }
+
+    #[test]
+    fn target_policy_filters_occluded_candidates_only_when_configured() {
+        let mk = |root: u64, hp: i32, visible: Option<bool>| PlayerTarget {
+            root,
+            is_local: false,
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            hp,
+            head: Vec3::new(0.0, 1.54, 0.0),
+            feet: Vec3::new(0.0, 0.0, 0.0),
+            aim: Vec3::new(0.0, 1.0, 0.0),
+            bounds: None,
+            bones: BoneSet::default(),
+            visible,
+            ads: 0.0,
+            want_ads: false,
+            want_canted_ads: false,
+            want_fire: false,
+        };
+        let targets = [
+            mk(1, 100, Some(true)),
+            mk(2, 100, Some(false)),
+            mk(3, 100, None),
+        ];
+        // Opt-in policy: nothing is filtered out (the wallbang measurement
+        // setting, kept as an explicit choice).
+        let any = build_candidates(&targets, wallbang::TargetPolicy::AllowOccluded);
+        assert_eq!(any.len(), 3);
+        assert!(any.iter().any(|c| c.id == 2));
+        // Default policy: the occluded target (id 2) is skipped, but the one
+        // with no visibility data (id 3, Unknown) is kept so a missing CHAMS
+        // signal cannot disable the aimbot.
+        let vis = build_candidates(&targets, wallbang::TargetPolicy::VisibleOnly);
+        assert_eq!(vis.len(), 2);
+        assert_eq!(vis[0].id, 1);
+        assert_eq!(vis[1].id, 3);
+    }
+
+    #[test]
+    fn visibility_map_is_applied_per_player_root() {
+        let mut vis = PlayerVisibility::new();
+        vis.insert(0x10, true);
+        vis.insert(0x20, false);
+        let mut targets = [
+            PlayerTarget {
+                root: 0x10,
+                is_local: false,
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 100,
+                head: Vec3::new(0.0, 1.54, 0.0),
+                feet: Vec3::new(0.0, 0.0, 0.0),
+                aim: Vec3::new(0.0, 1.0, 0.0),
+                bounds: None,
+                bones: BoneSet::default(),
+                visible: None,
+                ads: 0.0,
+                want_ads: false,
+                want_canted_ads: false,
+                want_fire: false,
+            },
+            PlayerTarget {
+                root: 0x20,
+                is_local: false,
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 100,
+                head: Vec3::new(0.0, 1.54, 0.0),
+                feet: Vec3::new(0.0, 0.0, 0.0),
+                aim: Vec3::new(0.0, 1.0, 0.0),
+                bounds: None,
+                bones: BoneSet::default(),
+                visible: None,
+                ads: 0.0,
+                want_ads: false,
+                want_canted_ads: false,
+                want_fire: false,
+            },
+            PlayerTarget {
+                root: 0x30,
+                is_local: false,
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 100,
+                head: Vec3::new(0.0, 1.54, 0.0),
+                feet: Vec3::new(0.0, 0.0, 0.0),
+                aim: Vec3::new(0.0, 1.0, 0.0),
+                bounds: None,
+                bones: BoneSet::default(),
+                visible: None,
+                ads: 0.0,
+                want_ads: false,
+                want_canted_ads: false,
+                want_fire: false,
+            },
+        ];
+        apply_player_visibility(&mut targets, Some(&vis));
+        assert_eq!(targets[0].visible, Some(true));
+        assert_eq!(targets[1].visible, Some(false));
+        // No chams line for this player this tick => unknown, not occluded.
+        assert_eq!(targets[2].visible, None);
+        // Stale file: every player resets to unknown so a dead chams cannot
+        // leave a stale "visible" flag pinned on.
+        apply_player_visibility(&mut targets, None);
+        assert!(targets.iter().all(|t| t.visible.is_none()));
     }
 
     #[test]

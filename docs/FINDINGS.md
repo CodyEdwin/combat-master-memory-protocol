@@ -260,6 +260,28 @@ View-angle samples (Euler degrees, pitch/yaw): `5.5/252.3`, `-8.6/53.6`, `4.7/19
 Health samples transitioned `0` (killed/respawning, HUD showed respawn timer) → `30`
 (in the Deathmatch) / `100` (in the Kill Confirmed match) after respawn.
 
+## Wallbang measurement (2027-01-01, live private match)
+
+No penetration/pierce system exists in the IL2CPP metadata, and damage is
+server-authoritative over Photon Bolt, so whether shots through geometry land is
+an empirical question. Measured with cmaim's shot probe (Combat Master PID
+651042, bots, silent aim, 4.5 min, 931 conclusive burst windows):
+
+- every alive bot reads `_lastKnowHealth = 30`, so any hit is a one-shot kill and
+  all 145 damage readings were exactly 30 (never partial)
+- visible target (positive control): 115 of 840 bursts killed (13.7%)
+- occluded target: 2 of 91 bursts killed (2.2%)
+- background control: enemies die with no shot at them at 0.116 deaths per
+  enemy-second; the occluded windows total 31.3 s, so ~3.6 coincidental kills are
+  expected. The 2 observed are consistent with bots killing each other
+  (`P(X >= 2) = 0.88`), while visible kills are far above churn (`P = 5.6e-16`).
+
+**Result: shots fired at an occluded enemy deal no damage — wallbang is not
+possible.** cmaim therefore defaults to a visible-only target policy
+(`/tmp/cmaim_target_visibility`, default `visible`; `allow-occluded` restores the
+old engage-anything behaviour). The probe is `cmaim/src/wallbang.rs`; the log is
+`/tmp/cmaim_wallbang.log`, summarized by `scripts/wallbang_report.py`.
+
 ## Limitations / notes
 
 - Process addresses change every launch and on player respawn (`MyPlayer`, list items).

@@ -232,6 +232,8 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_smooth` | aim smooth factor `0..1` (default `0.25`) |
 | `/tmp/cmaim_sens` | mouse counts per degree (default `5.7`, calibrated on this build) |
 | `/tmp/cmaim_ads_min` | minimum local ADS percent to engage aimbot (default `0.1`) |
+| `/tmp/cmaim_target_visibility` | target visibility policy: `visible` / `visible-only` / `los` (default) vs `allow-occluded` / `any` / `wallbang` (engage occluded targets too) |
+| `/tmp/cmaim_wallbang.log` | written by cmaim: one `probe ...` line per firing burst (target HP before/after + visibility class) plus a periodic `background ...` control line |
 | `/tmp/cmaim_silent` | `1`/`on` = silent aim (bullet redirect, view still), `0`/off = normal view aimbot (default ON when file absent) |
 | `/tmp/cmaim_canted_ads` | `1`/on = Canted ADS (gun sideways) via `OnAdsInput` swap, `0`/off = regular ADS |
 | `/tmp/cmaim_aim_debug` | `1`/on = aim/silent-aim debug dots + HUD (default ON when absent), `0`/off = hide |
@@ -239,7 +241,7 @@ and **Combat Master (Chams + Aimbot)** (runs `~/cm.sh` directly in a terminal).
 | `/tmp/cmaim_state_on` | debug only: write live state to `/tmp/cmaim_state.txt` and log every 3 s |
 | `/tmp/cm_camera_state.txt` | written by `chams`: real render Camera pose (`pos/fwd/up/right/fov`) |
 | `/tmp/cm_players_state.txt` | written by `chams`: `player <root> <x> <y> <z> <local> <alive>` actual Transform positions |
-| `/tmp/cm_player_bounds.txt` | written by `chams`: `bounds <hex root> <ymin> <ymax>` rendered body vertical bounds per player |
+| `/tmp/cm_player_bounds.txt` | written by `chams`: `bounds <hex root> <ymin> <ymax>` rendered body vertical bounds, `bone <hex root> <role> <x> <y> <z>` live skeleton points, and `vis <hex root> 0|1` per-player line of sight per player |
 
 The overlay draws for every alive non-local player inside the camera frustum:
 enemy box (red), health bar (green, scaled by `_lastKnowHealth`) and head marker
@@ -281,6 +283,53 @@ The ESP box top / head marker still use the head point (`feet + 1.54 m`,
 `EYE_HEIGHT`), so the crosshair sits on the chest while the head marker is
 visibly above it.
 
+## Shooting through walls (measured: not possible)
+
+`chams` already classifies every body renderer as in-sight or occluded (the
+green/red CHAMS colours). That per-player verdict is published as a
+`vis <hex root> 0|1` line in `/tmp/cm_player_bounds.txt` (`1` = any body part is
+in line of sight from the local camera, `0` = fully occluded), and `cmaim`
+reads it into `PlayerTarget.visible`.
+
+**Measurement.** `cmaim` logs one `probe` line per firing burst to
+`/tmp/cmaim_wallbang.log`: the target's `_lastKnowHealth` when the burst
+started, the lowest health seen, and the visibility class from CHAMS. The window
+stays open for `wallbang::TAIL_MS` (800 ms) after the last shot, because
+server-authoritative lag-compensated damage arrives a few frames late — without
+that tail every hit is missed. Live run (Combat Master PID 651042, private match
+with bots, silent aim on):
+
+| class | conclusive bursts | bursts that dealt damage | damage per 100 firing frames |
+|---|---|---|---|
+| visible (positive control) | 840 | 115 (13.7%) | 27.00 |
+| occluded | 91 | 2 (2.2%) | 4.72 |
+
+Every alive bot reads `_lastKnowHealth = 30`, so any hit is a one-shot kill and
+every damage reading is exactly 30 (never partial). Visible bursts kill far above
+the background rate, confirming the instrument works. **Occluded bursts do not:**
+the game's own bots kill each other, and a background control (enemies dying with
+no shot at them) measured 23 deaths over 198 enemy-seconds = 0.116 deaths per
+enemy-second. The occluded windows total 31.3 s, so ~3.6 coincidental kills are
+expected; 2 were seen (Poisson `P(X ≥ 2) = 0.88`). The occluded "kills" are
+entirely explained by bots fighting each other.
+
+Consistent with the metadata: the game has no penetration/pierce system, and
+damage is server-authoritative over Photon Bolt. Shots fired at an enemy behind
+geometry deal no damage, so there is **no wallbang capability**.
+
+**Behaviour.** Because wallbang does not work, the aimbot's default target
+policy is *visible-only*: occluded enemies are skipped instead of wasting a
+burst on them. Control it with `/tmp/cmaim_target_visibility`:
+
+| value | behaviour |
+|---|---|
+| absent, `visible`, `visible-only`, `los` (default) | engage only targets CHAMS reports in sight |
+| `allow-occluded`, `any`, `wallbang` | engage targets regardless of line of sight (the pre-measurement behaviour; no damage lands through geometry) |
+
+An `Unknown` target (CHAMS published no `vis` line for that player, e.g. the
+helper is not injected) is still engaged under the default, so a missing
+visibility signal degrades to the old behaviour instead of disabling the aimbot.
+
 ## Projection assumptions
 
 - **Camera pose:** the real render `Camera` transform, read on the Unity main
@@ -306,7 +355,9 @@ visibly above it.
   (`EYE_HEIGHT`) plus `HEAD_TOP`. Without the chams file, `cmaim` falls back to
   the root network field.
 - **Visibility (`chams` red/green):** linecasts use the real render camera position
-  (`render_camera_pose`), not `_targetPos`/the local network position.
+  (`render_camera_pose`), not `_targetPos`/the local network position. The same
+  per-renderer verdict drives the aimbot's target policy (see *Shooting through
+  walls* above).
 - **View angles:** `CameraController._previousWorldRotation` (`+0x114`, Euler
   degrees, x = pitch, y = yaw; positive pitch is down) is used only as a fallback.
 - **Screen size:** fixed `1600x900` (matches the test display `:0`).
@@ -404,6 +455,6 @@ installed" /tmp/cmchams.log` = 1), `cmaim` started on the same PID with
   with ADS shots (view stayed still, shots redirected). Hip-fire fire input
   (Xbox right trigger `ABS_RZ` / left mouse / `PlayerAutoFire._isWantFire`) is
   included in the silent-aim gate.
-- **Tests:** `make test` passes 7 cmread + 13 chams + 6 overlay + 22 cmaim
-  + 2 cmaim-settings tests (50 total); `make lint`, `make fmt-check` and
+- **Tests:** `make test` passes 7 cmread + 15 chams + 6 overlay + 50 cmaim
+  + 2 cmaim-settings tests (80 total); `make lint`, `make fmt-check` and
   `make build` pass on the final workspace.

@@ -98,6 +98,23 @@ fn is_actor_layer(layer: i32) -> bool {
     ACTOR_LAYERS.contains(&layer)
 }
 
+/// Layers that make up a character's own body: 14 Player, 15 PlayerRagdoll.
+/// Weapons (17), obstacles (18) and props (19) are excluded because their
+/// visibility says nothing about whether the *character* can be seen.
+fn is_body_layer(layer: i32) -> bool {
+    layer == 14 || layer == 15
+}
+
+/// A player counts as "in sight" when any of their body renderers is currently
+/// classified visible by the debounced CHAMS visibility state (the same state
+/// that colours them green). Occluded means every body part is behind
+/// geometry. Non-body parts are ignored.
+fn any_body_part_visible(parts: impl Iterator<Item = (i32, bool)>) -> bool {
+    parts
+        .filter(|(layer, _)| is_body_layer(*layer))
+        .any(|(_, visible)| visible)
+}
+
 /// Sample points around a world-space renderer AABB: centre, top, bottom,
 /// right and left. A part is "in view" if any of these is unobstructed.
 fn bounds_samples(center: [f32; 3], extents: [f32; 3]) -> [[f32; 3]; 5] {
@@ -1684,6 +1701,27 @@ impl Chams {
                 }
                 break;
             }
+            // Per-player visibility for wallbang targeting: 1 when any body
+            // renderer is currently in line of sight from the local camera, 0
+            // when the whole body is occluded. This reads the same debounced
+            // visibility state that drives the CHAMS colouring (green in sight
+            // / red occluded), so the aimbot's view of "occluded" matches what
+            // is drawn on screen.
+            let any_visible = any_body_part_visible(rs.iter().map(|&r| {
+                let key = r as usize;
+                let layer = self.renderer_layers.get(&key).copied().unwrap_or(15);
+                let vis = self
+                    .visibility_state
+                    .get(&key)
+                    .map(|e| e.0)
+                    .unwrap_or(false);
+                (layer, vis)
+            }));
+            body.push_str(&format!(
+                "vis {:x} {}\n",
+                p as usize,
+                if any_visible { 1 } else { 0 }
+            ));
         }
         if !body.is_empty() {
             crate::log::log_once(
@@ -2206,5 +2244,37 @@ mod tests {
         assert!((0.63..=2.13).contains(&1.54));
         assert!((0.63..=2.13).contains(&1.50));
         assert!((0.0..=1.38).contains(&1.00));
+    }
+
+    #[test]
+    fn per_player_visibility_is_any_sight_of_a_body_part() {
+        // One visible body part is enough for the player to count as in sight.
+        assert!(any_body_part_visible([(14, false), (15, true)].into_iter()));
+        assert!(any_body_part_visible([(14, true)].into_iter()));
+        // Every body part occluded => the player is occluded.
+        assert!(!any_body_part_visible(
+            [(14, false), (15, false)].into_iter()
+        ));
+        // Nothing known about the player => not "visible" (occluded).
+        assert!(!any_body_part_visible(std::iter::empty()));
+        // Weapon (17), obstacle (18) and prop (19) parts never make a player
+        // visible: they are not the character's body.
+        assert!(!any_body_part_visible(
+            [(17, true), (18, true), (19, true)].into_iter()
+        ));
+        // ...and they do not mask a genuinely occluded body either.
+        assert!(!any_body_part_visible(
+            [(14, false), (17, true)].into_iter()
+        ));
+    }
+
+    #[test]
+    fn body_layer_is_only_player_and_ragdoll() {
+        for layer in [14, 15] {
+            assert!(is_body_layer(layer), "layer {layer} is a body layer");
+        }
+        for layer in [0, 5, 9, 10, 16, 17, 18, 19, 23, 31] {
+            assert!(!is_body_layer(layer), "layer {layer} is not a body layer");
+        }
     }
 }
