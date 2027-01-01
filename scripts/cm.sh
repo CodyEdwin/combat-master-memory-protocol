@@ -16,6 +16,12 @@ CMAIM_BIN="$REPO/cmaim/target/release/cmaim"
 START_SCRIPT="$REPO/research/start_game0.sh"
 CHAMS_LOG="${CMCHAMS_LOG:-/tmp/cmchams.log}"
 
+# CMAIM_AUTOSTART=0 launches the game + CHAMS only, without the external ESP
+# overlay / aimbot.  That split lets a freeze be bisected: a hang with CHAMS
+# alone points at the in-process hook, a hang only after cmaim attaches points
+# at the external overlay + aimbot loop.
+CMAIM_AUTOSTART="${CMAIM_AUTOSTART:-1}"
+
 run_root() {
   if [[ "$(id -u)" -eq 0 ]]; then
     "$@"
@@ -56,6 +62,28 @@ build_cmaim() {
     (cd "$REPO/overlay" && cargo build --release >/dev/null)
     (cd "$REPO/cmaim" && cargo build --release >/dev/null)
   fi
+}
+
+# Wait until the game has actually loaded (RSS above GAME_READY_RSS kB) before
+# injecting: injecting into a half-initialised process (still in IL2CPP init,
+# ~50 MB RSS) makes the game crash on startup with an unknown signal.
+GAME_READY_RSS="${GAME_READY_RSS:-1200000}"
+wait_game_ready() {
+  local pid="$1" rss=""
+  for i in $(seq 1 180); do
+    if [[ ! -d "/proc/$pid" ]]; then
+      echo "error: game process $pid exited before it finished loading" >&2
+      return 1
+    fi
+    rss="$(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ')"
+    if [[ -n "$rss" && "$rss" -ge "$GAME_READY_RSS" ]]; then
+      echo "==> game loaded (PID $pid, rss=${rss} kB after ${i}s)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "warning: game RSS ${rss:-?} kB still under ${GAME_READY_RSS} kB after 180s; injecting anyway" >&2
+  return 0
 }
 
 inject_chams() {
@@ -106,18 +134,36 @@ start_cmaim() {
 build_chams
 build_cmaim
 
+# Bisect switch: CM_NO_CMAIM=1 starts the game + CHAMS but NOT cmaim.  cmaim was
+# running for all three total system freezes on 2027-01-01, so a CHAMS-only run
+# is the only way to tell whether the aimbot loop is implicated.
+START_CMAIM="${CM_NO_CMAIM:-0}"
+if [[ "$START_CMAIM" = "1" ]]; then
+  START_CMAIM=0
+else
+  START_CMAIM=1
+fi
+
+start_cmaim_maybe() {
+  if [[ "$START_CMAIM" = "1" ]]; then
+    start_cmaim "$1"
+  else
+    echo "==> CM_NO_CMAIM set: skipping cmaim (CHAMS only)"
+  fi
+}
+
 pid="$(find_game_pid)"
 if [[ -n "$pid" ]]; then
   if grep -q "libcmchams" "/proc/$pid/maps" 2>/dev/null; then
     echo "Combat Master (PID $pid) is already running with CHAMS loaded."
     echo "    log: $CHAMS_LOG"
-    start_cmaim "$pid"
+    start_cmaim_maybe "$pid"
     exit 0
   fi
   echo "==> Combat Master already running (PID $pid); injecting CHAMS"
   : > "$CHAMS_LOG" 2>/dev/null || true
   inject_chams "$pid"
-  start_cmaim "$pid"
+  start_cmaim_maybe "$pid"
   exit 0
 fi
 
@@ -135,6 +181,29 @@ if [[ -z "$pid" ]]; then
   echo "error: game process not found after launch" >&2
   exit 1
 fi
-sleep 2
+
+# Wait until the game has finished loading before injecting.  Injecting into a
+# game that is still in IL2CPP/asset init (RSS ~48MB) crashes it with
+# "Received signal UNKNOWN"; a loaded game sits at ~1.4GB RSS.
+wait_game_loaded() {
+  local pid="$1" rss=""
+  for _ in $(seq 1 180); do
+    if [[ ! -d "/proc/$pid" ]]; then
+      echo "error: game process $pid exited before it finished loading" >&2
+      return 1
+    fi
+    rss="$(awk '{print $2}' "/proc/$pid/statm" 2>/dev/null || echo 0)"
+    rss=$(( rss * 4096 / 1024 ))
+    if [[ "$rss" -ge 1200000 ]]; then
+      echo "==> game loaded (PID $pid, RSS ${rss}KB)"
+      return 0
+    fi
+    sleep 2
+  done
+  echo "warning: game did not reach loaded RSS in time (PID $pid, RSS ${rss}KB); injecting anyway" >&2
+  return 0
+}
+
+wait_game_loaded "$pid" || exit 1
 inject_chams "$pid"
-start_cmaim "$pid"
+start_cmaim_maybe "$pid"
