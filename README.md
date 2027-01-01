@@ -142,8 +142,13 @@ overlay/        transparent click-through X11 ARGB overlay + world→screen proj
 cmaim/          external ESP/tracer/radar drawing, ADS-only aimbot, silent aim,
                 in-game mod menu, settings GUI (cmaim/src/bin/cmaim-settings.rs)
 scripts/        cm.sh — launch Combat Master, inject chams, start overlay + aimbot
+                release.sh — build + stage + package a release tarball
+                build_site.sh — stage the GitHub Pages site
 docs/           PROTOCOL.md, FINDINGS.md, CHAMS.md, ESP_AIMBOT.md
+                site: index.html (overview/showcase), tutorial.html, docs.html
 ```
+
+Public docs site (GitHub Pages): <https://codyedwin.github.io/combat-master-memory-protocol/>
 
 ## License
 
