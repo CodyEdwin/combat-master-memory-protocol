@@ -168,20 +168,32 @@ fn target_debug(cam: &Camera, t: &PlayerTarget) -> TargetDebug {
     }
 }
 
+/// Build the aim candidates for this frame plus, for each candidate, the
+/// index of the `PlayerTarget` it came from.
+///
+/// The policy filter (visible-only by default) drops occluded targets, so
+/// candidate indices are NOT target indices — every caller that needs the
+/// underlying target must go through the returned map. Indexing `targets`
+/// directly with a candidate index would aim at the wrong player.
 fn build_candidates(
     targets: &[PlayerTarget],
     policy: wallbang::TargetPolicy,
-) -> Vec<aim::AimCandidate> {
-    targets
-        .iter()
-        .filter(|t| t.is_local || policy.allows(wallbang::Visibility::from_flag(t.visible)))
-        .map(|t| aim::AimCandidate {
+) -> (Vec<aim::AimCandidate>, Vec<usize>) {
+    let mut cands = Vec::new();
+    let mut map = Vec::new();
+    for (ti, t) in targets.iter().enumerate() {
+        if !t.is_local && !policy.allows(wallbang::Visibility::from_flag(t.visible)) {
+            continue;
+        }
+        cands.push(aim::AimCandidate {
             id: t.root,
             aim: t.aim,
             alive: t.hp > 0,
             is_local: t.is_local,
-        })
-        .collect()
+        });
+        map.push(ti);
+    }
+    (cands, map)
 }
 
 /// Which targets the aimbot may engage (`/tmp/cmaim_target_visibility`).
@@ -198,7 +210,7 @@ fn read_target_policy() -> wallbang::TargetPolicy {
 /// Fill preview info (best/next candidate) when the aimbot is not running.
 fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug) {
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let candidates = build_candidates(targets, read_target_policy());
+    let (candidates, map) = build_candidates(targets, read_target_policy());
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.fov = fov;
     debug.engaged = false;
@@ -206,7 +218,9 @@ fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug
     debug.locked = None;
     debug.shot_dir = None;
     debug.mouse_delta = (0, 0);
-    debug.next = ranked.first().map(|&(i, _)| target_debug(cam, &targets[i]));
+    debug.next = ranked
+        .first()
+        .map(|&(i, _)| target_debug(cam, &targets[map[i]]));
 }
 
 type PlayerPositions = std::collections::HashMap<u64, Vec3>;
@@ -1051,7 +1065,7 @@ fn aim_step(
     let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
     let ads_engaged = aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted);
     let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let candidates = build_candidates(targets, read_target_policy());
+    let (candidates, cmap) = build_candidates(targets, read_target_policy());
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.silent = silent;
     debug.trigger_held = trigger_held;
@@ -1063,7 +1077,9 @@ fn aim_step(
     debug.target = None;
     debug.shot_dir = None;
     debug.mouse_delta = (0, 0);
-    debug.next = ranked.first().map(|&(i, _)| target_debug(cam, &targets[i]));
+    debug.next = ranked
+        .first()
+        .map(|&(i, _)| target_debug(cam, &targets[cmap[i]]));
     if !(ads_engaged || (silent && fire_held)) {
         *locked = None;
         clear_silent_target();
@@ -1078,20 +1094,23 @@ fn aim_step(
         clear_silent_target();
         return None;
     };
+    // Candidate index -> PlayerTarget index: the policy filter may have
+    // dropped occluded targets, so these indices are not interchangeable.
+    let ti = cmap[idx];
     *locked = Some(candidates[idx].id);
     debug.engaged = true;
     debug.locked = *locked;
-    debug.target = Some(target_debug(cam, &targets[idx]));
+    debug.target = Some(target_debug(cam, &targets[ti]));
     debug.next = ranked
         .iter()
         .find(|(i, _)| *i != idx)
-        .map(|&(i, _)| target_debug(cam, &targets[i]));
+        .map(|&(i, _)| target_debug(cam, &targets[cmap[i]]));
     if silent {
-        debug.shot_dir = write_silent_target(cam, targets[idx].aim);
-        return Some((targets[idx].root, 0, 0));
+        debug.shot_dir = write_silent_target(cam, targets[ti].aim);
+        return Some((targets[ti].root, 0, 0));
     }
     clear_silent_target();
-    let (dx, dy) = aim::mouse_delta(cam, targets[idx].aim, smooth, sens);
+    let (dx, dy) = aim::mouse_delta(cam, targets[ti].aim, smooth, sens);
     debug.mouse_delta = (dx, dy);
     if dx != 0 || dy != 0 {
         if let Some(inp) = input.as_mut() {
@@ -1100,7 +1119,7 @@ fn aim_step(
             }
         }
     }
-    Some((targets[idx].root, dx, dy))
+    Some((targets[ti].root, dx, dy))
 }
 
 const TARGET_LABEL_W: i32 = 500;
@@ -1812,16 +1831,24 @@ mod tests {
         ];
         // Opt-in policy: nothing is filtered out (the wallbang measurement
         // setting, kept as an explicit choice).
-        let any = build_candidates(&targets, wallbang::TargetPolicy::AllowOccluded);
+        let (any, any_map) = build_candidates(&targets, wallbang::TargetPolicy::AllowOccluded);
         assert_eq!(any.len(), 3);
         assert!(any.iter().any(|c| c.id == 2));
+        // No filtering => candidate index == target index.
+        assert_eq!(any_map, vec![0, 1, 2]);
         // Default policy: the occluded target (id 2) is skipped, but the one
         // with no visibility data (id 3, Unknown) is kept so a missing CHAMS
         // signal cannot disable the aimbot.
-        let vis = build_candidates(&targets, wallbang::TargetPolicy::VisibleOnly);
+        let (vis, vis_map) = build_candidates(&targets, wallbang::TargetPolicy::VisibleOnly);
         assert_eq!(vis.len(), 2);
         assert_eq!(vis[0].id, 1);
         assert_eq!(vis[1].id, 3);
+        // The map is what keeps aim pointed at the right player after
+        // filtering: candidate 1 is target 2 (id 3), NOT target 1 (id 2, which
+        // is the occluded one that was filtered out).
+        assert_eq!(vis_map, vec![0, 2]);
+        assert_eq!(targets[vis_map[1]].root, 3);
+        assert_eq!(targets[vis_map[1]].root, vis[1].id);
     }
 
     #[test]
