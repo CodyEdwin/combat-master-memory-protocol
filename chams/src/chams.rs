@@ -206,6 +206,50 @@ pub struct BonePoints {
     pub valid: bool,
 }
 
+/// Skeleton layout of one `SkinnedMeshRenderer`, resolved once.
+///
+/// `skinned_bone_points` identifies anatomically named bones by calling the
+/// managed `Transform.get_name` for every bone. That cost a managed invoke per
+/// bone, for every body renderer of every player, on every publish tick even
+/// though a renderer's bone order never changes. Resolve it once and keep only
+/// the indices; later frames call `get_position` alone.
+#[derive(Clone, Default)]
+pub struct BoneRoleMap {
+    /// Bone array length the map was built for; a change invalidates it.
+    pub len: usize,
+    pub head: Option<usize>,
+    pub neck: Option<usize>,
+    pub chest: Option<usize>,
+    pub hips: Option<usize>,
+    /// Number of bones whose name matched a humanoid role (0 = not a body).
+    pub named: u32,
+}
+
+impl BoneRoleMap {
+    /// Fold one bone's name into the role map, keeping the first match per role.
+    pub fn record(&mut self, index: usize, name: &str) {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("head") && self.head.is_none() {
+            self.head = Some(index);
+            self.named += 1;
+        } else if lower.contains("neck") && self.neck.is_none() {
+            self.neck = Some(index);
+            self.named += 1;
+        } else if lower.contains("spine") && self.chest.is_none() {
+            self.chest = Some(index);
+            self.named += 1;
+        } else if (lower.contains("hip") || lower.contains("pelvis")) && self.hips.is_none() {
+            self.hips = Some(index);
+            self.named += 1;
+        }
+    }
+
+    /// True when this skeleton looks like a character body, not a weapon/prop.
+    pub fn is_humanoid(&self) -> bool {
+        self.named > 0
+    }
+}
+
 /// Resolved classes, methods and materials used by the main-thread frame loop.
 pub struct Chams {
     api: Api,
@@ -246,6 +290,15 @@ pub struct Chams {
     old_renderers_array_handle: *mut c_void,
     actor_renderers: HashMap<usize, Vec<*mut c_void>>,
     renderer_layers: HashMap<usize, i32>,
+    /// Bone-index -> anatomical role for a renderer's skeleton, resolved once.
+    ///
+    /// The skeleton layout (bone count and which index is head/neck/chest/hips)
+    /// is fixed for a character model, but `skinned_bone_points` was resolving
+    /// it by calling the managed `Transform.get_name` for every bone of every
+    /// body renderer of every player on each publish tick. Those names never
+    /// change for a given renderer, so resolve them once and cache the indices;
+    /// every later frame only needs `get_position` per bone.
+    bone_roles: HashMap<usize, BoneRoleMap>,
     player_sig: Vec<usize>,
     last_map_tick: u64,
     physics_linecast: *mut c_void,
@@ -532,6 +585,7 @@ impl Chams {
             old_renderers_array_handle: std::ptr::null_mut(),
             actor_renderers: HashMap::new(),
             renderer_layers: HashMap::new(),
+            bone_roles: HashMap::new(),
             player_sig: Vec::new(),
             last_map_tick: 0,
             physics_linecast,
@@ -1437,7 +1491,7 @@ impl Chams {
     /// Publish actual per-player transforms (and local/alive flags) for the
     /// external ESP/aimbot helper. Written atomically to
     /// /tmp/cm_players_state.txt on the main thread.
-    unsafe fn publish_players_state(&self) {
+    unsafe fn publish_players_state(&mut self) {
         let players = self.read_players();
         let local = self.local_player();
         let mut body = String::new();
@@ -1477,7 +1531,7 @@ impl Chams {
     ///
     /// Returns `None` when the renderer is not a SkinnedMeshRenderer, has no
     /// bones, or the accessors were unavailable at startup.
-    unsafe fn skinned_bone_points(&self, renderer: *mut c_void) -> Option<BonePoints> {
+    unsafe fn skinned_bone_points(&mut self, renderer: *mut c_void) -> Option<BonePoints> {
         if renderer.is_null() || self.smr_get_bones.is_null() {
             return None;
         }
@@ -1494,15 +1548,59 @@ impl Chams {
         if !(1..=512).contains(&len) {
             return None;
         }
+        let len = len as usize;
+        // Resolve the skeleton's bone names ONCE per renderer and cache the
+        // indices. Calling the managed Transform.get_name for every bone on
+        // every publish tick was a managed invoke per bone per player, on the
+        // game's main thread; the bone order never changes for a given model.
+        let key = renderer as usize;
+        let cached_ok = self
+            .bone_roles
+            .get(&key)
+            .map(|m| m.len == len)
+            .unwrap_or(false);
+        let roles = if cached_ok {
+            self.bone_roles.get(&key).cloned().unwrap_or_default()
+        } else {
+            let mut roles = BoneRoleMap {
+                len,
+                ..Default::default()
+            };
+            let mut sample_names: Vec<String> = Vec::new();
+            for i in 0..len {
+                let bone = *((bones_arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
+                if bone.is_null() || !is_alive(bone) {
+                    continue;
+                }
+                if self.transform_get_name.is_null() {
+                    break;
+                }
+                let s = self.invoke0(self.transform_get_name, bone);
+                if s.is_null() {
+                    continue;
+                }
+                if let Some(name) = crate::api::read_managed_string(s) {
+                    if sample_names.len() < 24 {
+                        sample_names.push(name.clone());
+                    }
+                    roles.record(i, &name);
+                }
+            }
+            if !roles.is_humanoid() {
+                crate::log::log_once(
+                    "bone-unmatched-names",
+                    &format!("no head bone matched; skeleton names={sample_names:?} len={len}"),
+                );
+            }
+            self.bone_roles.insert(key, roles.clone());
+            roles
+        };
         let mut out = BonePoints::default();
         let mut lowest_y = f32::INFINITY;
         let mut highest_y = f32::NEG_INFINITY;
         let mut lowest_pt: Option<[f32; 3]> = None;
         let mut highest_pt: Option<[f32; 3]> = None;
-        let mut sample_names: Vec<String> = Vec::new();
-        let mut named = 0u32;
-        let mut humanoid = false;
-        for i in 0..len as usize {
+        for i in 0..len {
             let bone = *((bones_arr as *const u8).add(0x20 + i * 8) as *const *mut c_void);
             if bone.is_null() || !is_alive(bone) {
                 continue;
@@ -1522,53 +1620,32 @@ impl Chams {
             }
             if p[1] < lowest_y {
                 lowest_pt = Some(p);
+                lowest_y = p[1];
             }
             if p[1] > highest_y {
                 highest_pt = Some(p);
+                highest_y = p[1];
             }
-            lowest_y = lowest_y.min(p[1]);
-            highest_y = highest_y.max(p[1]);
-            // Identify bones by name so the aim point is anatomical rather than
-            // a guessed fraction of the span. Names are the Unity humanoid-ish
-            // skeleton: Head / Neck / Spine / Hips / Chest.
-            let nm = if self.transform_get_name.is_null() {
-                None
-            } else {
-                let s = self.invoke0(self.transform_get_name, bone);
-                if s.is_null() {
-                    None
-                } else {
-                    crate::api::read_managed_string(s)
-                }
-            };
-            if let Some(name) = nm {
-                if sample_names.len() < 24 {
-                    sample_names.push(name.clone());
-                }
-                let lower = name.to_ascii_lowercase();
-                named += 1;
-                if lower.contains("head") && out.head.is_none() {
-                    out.head = Some(p);
-                    humanoid = true;
-                } else if lower.contains("neck") && out.neck.is_none() {
-                    out.neck = Some(p);
-                    humanoid = true;
-                } else if lower.contains("spine") && out.chest.is_none() {
-                    out.chest = Some(p);
-                    humanoid = true;
-                } else if (lower.contains("hip") || lower.contains("pelvis")) && out.hips.is_none()
-                {
-                    out.hips = Some(p);
-                    humanoid = true;
-                }
+            // Anatomical roles come from the cached index map, not a re-lookup.
+            if roles.head == Some(i) {
+                out.head = Some(p);
+            } else if roles.neck == Some(i) {
+                out.neck = Some(p);
+            } else if roles.chest == Some(i) {
+                out.chest = Some(p);
+            } else if roles.hips == Some(i) {
+                out.hips = Some(p);
             }
         }
-        if named == 0 || !lowest_y.is_finite() || !highest_y.is_finite() {
+        if !lowest_y.is_finite() || !highest_y.is_finite() {
+            return None;
+        }
+        let named = roles.named;
+        if named == 0 {
             crate::log::log_once(
                 "bone-nonamed",
                 &format!(
-                    "no bones named: len={len} named={named} lowest={lowest_y} highest={highest_y} sample={:?}",
-                    sample_names
+                    "no bones named: len={len} named={named} lowest={lowest_y} highest={highest_y}"
                 ),
             );
             return None;
@@ -1577,10 +1654,6 @@ impl Chams {
         // skeleton with different naming still yields a usable point. Use the
         // real bone position, never a fabricated x/z of zero.
         if out.head.is_none() {
-            crate::log::log_once(
-                "bone-unmatched-names",
-                &format!("no head bone matched; skeleton names={sample_names:?}"),
-            );
             out.head = highest_pt;
         }
         if out.hips.is_none() {
@@ -1589,23 +1662,25 @@ impl Chams {
         out.lowest = lowest_pt;
         // Only a humanoid-named skeleton counts; a skinned weapon has names
         // (Base_Weapon/Trigger/Barrel/Mag) but never head/neck/spine/hip.
-        out.named = humanoid;
+        out.named = roles.is_humanoid();
         out.valid = true;
         Some(out)
     }
 
-    unsafe fn publish_player_bounds(&self) {
+    unsafe fn publish_player_bounds(&mut self) {
         let players = self.read_players();
         let mut body = String::new();
         for p in players {
-            let Some(rs) = self.actor_renderers.get(&(p as usize)) else {
+            // Clone the (small) renderer list so the bone walk below can take
+            // `&mut self` to reach the bone-role cache.
+            let Some(rs) = self.actor_renderers.get(&(p as usize)).cloned() else {
                 continue;
             };
             let mut ymin = f32::INFINITY;
             let mut ymax = f32::NEG_INFINITY;
             let mut count = 0u32;
             let ppos = self.player_transform_position(p).unwrap_or([0.0; 3]);
-            for &r in rs {
+            for &r in rs.iter() {
                 if !is_alive(r) {
                     continue;
                 }
@@ -1662,7 +1737,7 @@ impl Chams {
             // track crouch/prone/slide/jump). Published per player as
             // `bone <hex root> <head|neck|chest|hips> <x> <y> <z>`; cmaim prefers
             // these over the cached-AABB `bounds` span whenever present.
-            for &r in rs {
+            for &r in rs.iter() {
                 if !is_alive(r) {
                     continue;
                 }
@@ -1956,6 +2031,7 @@ impl Chams {
             self.visibility_state.clear();
             self.actor_renderers.clear();
             self.renderer_layers.clear();
+            self.bone_roles.clear();
             self.player_sig.clear();
             self.all_renderers.clear();
             if !self.renderers_array_handle.is_null() {
@@ -2149,6 +2225,53 @@ pub fn update_method_ptr() -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bone_role_map_keeps_the_first_match_per_role() {
+        let mut m = BoneRoleMap::default();
+        for (i, name) in [
+            "Root", "Hips", "Spine", "Spine1", "Neck", "Head", "Head_end",
+        ]
+        .iter()
+        .enumerate()
+        {
+            m.record(i, name);
+        }
+        // First Hips/Spine/Neck/Head win; later duplicates ("Spine1",
+        // "Head_end") must not overwrite them.
+        assert_eq!(m.hips, Some(1));
+        assert_eq!(m.chest, Some(2));
+        assert_eq!(m.neck, Some(4));
+        assert_eq!(m.head, Some(5));
+        assert_eq!(m.named, 4);
+        assert!(m.is_humanoid());
+    }
+
+    #[test]
+    fn bone_role_map_rejects_a_skinned_weapon_skeleton() {
+        // A gun is skinned too, but none of its bones are humanoid role names,
+        // so the map must stay non-humanoid and the bone walk gets skipped.
+        let mut m = BoneRoleMap::default();
+        for (i, name) in ["Base_Weapon", "Trigger", "Barrel", "Mag"]
+            .iter()
+            .enumerate()
+        {
+            m.record(i, name);
+        }
+        assert_eq!(m.named, 0);
+        assert!(!m.is_humanoid());
+        assert_eq!((m.head, m.neck, m.chest, m.hips), (None, None, None, None));
+    }
+
+    #[test]
+    fn bone_role_map_matches_names_case_insensitively() {
+        let mut m = BoneRoleMap::default();
+        m.record(3, "PELVIS");
+        m.record(7, "HEAD");
+        assert_eq!(m.hips, Some(3));
+        assert_eq!(m.head, Some(7));
+        assert!(m.is_humanoid());
+    }
 
     #[test]
     fn actor_layer_filter_excludes_world_and_local_fx() {

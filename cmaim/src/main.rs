@@ -376,14 +376,44 @@ fn parse_player_bones(text: &str) -> PlayerBones {
     out
 }
 
-fn read_player_bounds_file() -> Option<PlayerPositionsBounds> {
+/// Everything chams publishes into `/tmp/cm_player_bounds.txt`, parsed from a
+/// single read of the file.
+///
+/// The three sections (`bounds`, `bone`, `vis`) all live in that one file, and
+/// chams rewrites it atomically several times a second. Reading it once per
+/// frame instead of three times (one stat + full parse each) removes two
+/// redundant stat/read/parse cycles from the hot loop.
+#[derive(Default)]
+struct PlayerEnvelope {
+    bounds: Option<PlayerPositionsBounds>,
+    bones: Option<PlayerBones>,
+    vis: Option<PlayerVisibility>,
+}
+
+/// Read and parse `/tmp/cm_player_bounds.txt` once, returning every section.
+/// Returns an empty envelope when the file is missing or stale.
+fn read_player_envelope() -> PlayerEnvelope {
     let path = "/tmp/cm_player_bounds.txt";
-    let meta = fs::metadata(path).ok()?;
-    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
-        return None;
+    let Ok(meta) = fs::metadata(path) else {
+        return PlayerEnvelope::default();
+    };
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .map(|d| d.as_secs_f32() <= 1.0)
+        .unwrap_or(false);
+    if !fresh {
+        return PlayerEnvelope::default();
     }
-    let text = fs::read_to_string(path).ok()?;
-    Some(parse_player_bounds(&text))
+    let Ok(text) = fs::read_to_string(path) else {
+        return PlayerEnvelope::default();
+    };
+    PlayerEnvelope {
+        bounds: Some(parse_player_bounds(&text)),
+        bones: Some(parse_player_bones(&text)),
+        vis: Some(parse_player_visibility(&text)),
+    }
 }
 
 fn apply_player_bones(players: &mut [PlayerTarget], bones: Option<&PlayerBones>) {
@@ -404,26 +434,6 @@ fn apply_player_bones(players: &mut [PlayerTarget], bones: Option<&PlayerBones>)
             }
         }
     }
-}
-
-fn read_player_bones_file() -> Option<PlayerBones> {
-    let path = "/tmp/cm_player_bounds.txt";
-    let meta = fs::metadata(path).ok()?;
-    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    Some(parse_player_bones(&text))
-}
-
-fn read_player_visibility_file() -> Option<PlayerVisibility> {
-    let path = "/tmp/cm_player_bounds.txt";
-    let meta = fs::metadata(path).ok()?;
-    if meta.modified().ok()?.elapsed().ok()?.as_secs_f32() > 1.0 {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    Some(parse_player_visibility(&text))
 }
 
 fn apply_player_visibility(players: &mut [PlayerTarget], vis: Option<&PlayerVisibility>) {
@@ -834,6 +844,47 @@ struct LiveGame {
     classes: Vec<cmread::il2cpp::ClassInfo>,
     player_root: Option<cmread::il2cpp::ClassInfo>,
     class_scan_frame: u64,
+    full_scan_frame: u64,
+}
+
+/// What the class-rescan policy wants to do this frame.
+///
+/// Kept as a pure function so the "never re-scan the whole arena in the lobby"
+/// rule is unit-testable without a live process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rescan {
+    /// Nothing to do: the statics block is already known.
+    Idle,
+    /// Re-read the cached class address only (cheap; no arena scan).
+    ReReadClass,
+    /// The cached address is gone; a full arena scan is warranted.
+    FullScan,
+}
+
+/// Minimum frames between cheap re-reads of the cached `PlayerRoot` class.
+const REREAD_INTERVAL: u64 = 30;
+/// Minimum frames between full arena scans. `scan_classes` walks every writable
+/// region on an 8-byte stride and is seconds of work (measured 9.2 s page-cached
+/// / 27.6 s cold on a 428 MiB arena), so it must never be a per-frame cost.
+const FULL_SCAN_INTERVAL: u64 = 300;
+
+/// Should this frame attempt the cheap re-read of the cached class?
+///
+/// The re-read is how a lobby (`static_fields == 0`) notices that a match has
+/// started, so it must run regularly — but it is just a handful of reads at an
+/// address we already know, so it is cheap enough to poll.
+fn want_reread(needs_refresh: bool, since_reread: u64) -> bool {
+    needs_refresh && since_reread >= REREAD_INTERVAL
+}
+
+/// Should this frame escalate to a full `scan_classes` pass?
+///
+/// Only when the cheap path has already failed (the cached class address is
+/// gone, e.g. module unloaded after a process restart) and the throttle has
+/// elapsed. A healthy re-read never escalates: re-scanning an arena we can
+/// already address is what stalled the draw loop in the lobby.
+fn want_full_scan(reread_failed: bool, since_full_scan: u64) -> bool {
+    reread_failed && since_full_scan >= FULL_SCAN_INTERVAL
 }
 
 impl LiveGame {
@@ -847,17 +898,47 @@ impl LiveGame {
             classes,
             player_root,
             class_scan_frame: 0,
+            full_scan_frame: 0,
         })
     }
 
+    /// Refresh `PlayerRoot.static_fields` once a match starts.
+    ///
+    /// An il2cpp `Il2CppClass` lives at a FIXED address for the lifetime of the
+    /// process, so re-discovering it with a full `scan_classes` pass is pure
+    /// waste: that scan walks every writable region in 8 MiB chunks on an
+    /// 8-byte stride and was measured at 9.2 s page-cached / 27.6 s cold on a
+    /// 428 MiB arena dump. Running it inside the draw loop while sitting in the
+    /// lobby (where `static_fields` is legitimately null, so `needs` is always
+    /// true) is what made the aimbot's visual debug freeze for seconds at a
+    /// time. Re-read the cached class instead: a handful of reads, no scan.
     fn maybe_rescan(&mut self, frame: u64) {
         let needs = self
             .player_root
             .as_ref()
             .map(|pr| pr.static_fields == 0)
             .unwrap_or(true);
-        if needs && frame.saturating_sub(self.class_scan_frame) >= 1800 {
-            self.class_scan_frame = frame;
+        if !want_reread(needs, frame.saturating_sub(self.class_scan_frame)) {
+            return;
+        }
+        self.class_scan_frame = frame;
+        // Cheap path: re-read the class at its cached address to pick up the
+        // newly initialized static_fields block.
+        let reread_failed = match self.player_root.as_ref() {
+            Some(pr) => match cmread::il2cpp::read_class_at(&self.mem, pr.addr) {
+                Ok(fresh) => {
+                    self.player_root = Some(fresh);
+                    false
+                }
+                Err(_) => true,
+            },
+            None => true,
+        };
+        // Only when the cached address itself is unusable is a full arena scan
+        // the right tool. A successful re-read never escalates, and the scan is
+        // throttled separately because it is seconds of work.
+        if want_full_scan(reread_failed, frame.saturating_sub(self.full_scan_frame)) {
+            self.full_scan_frame = frame;
             self.classes = cmread::il2cpp::scan_classes(&self.mem);
             self.player_root = find_player_root(&self.classes);
         }
@@ -1312,16 +1393,14 @@ fn main() {
         }
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
-        let bounds = read_player_bounds_file();
-        apply_player_bounds(&mut players, bounds.as_ref());
-        let bones = read_player_bones_file();
-        apply_player_bones(&mut players, bones.as_ref());
-        let vis = read_player_visibility_file();
-        apply_player_visibility(&mut players, vis.as_ref());
+        let envelope = read_player_envelope();
+        apply_player_bounds(&mut players, envelope.bounds.as_ref());
+        apply_player_bones(&mut players, envelope.bones.as_ref());
+        apply_player_visibility(&mut players, envelope.vis.as_ref());
         if players.is_empty() {
-            // Only rescan classes while idle (menu/results) if PlayerRoot static
-            // fields are not initialized yet; scanning all classes every frame
-            // was the previous ~10 fps bottleneck.
+            // While idle (menu/results) PlayerRoot.static_fields is legitimately
+            // null, so only re-read the cached class here. A full class scan is
+            // seconds of work and is reserved for the cached-address-is-gone case.
             game.maybe_rescan(frame);
         }
         if xp_requeue_release {
@@ -1973,6 +2052,44 @@ mod tests {
             ..BoneSet::default()
         };
         assert_eq!(bone_aim_point(&bad, AimArea::Head), None);
+    }
+
+    #[test]
+    fn rescan_policy_polls_cheaply_but_never_escalates_to_a_scan() {
+        // A lobby (static_fields == 0) must poll the cached class regularly so
+        // it notices the match starting...
+        assert!(want_reread(true, REREAD_INTERVAL));
+        // ...but not every frame, and never while there is nothing to refresh.
+        assert!(!want_reread(true, REREAD_INTERVAL - 1));
+        assert!(!want_reread(false, u64::MAX));
+        // Regression: the lobby used to escalate to a full arena scan, which
+        // took 9-27 s and stalled the draw loop for seconds. A successful
+        // re-read must never trigger it, however long the loop has run.
+        assert!(!want_full_scan(false, u64::MAX));
+        // Only a genuinely unusable cached address escalates, and only once
+        // the (separate, much longer) throttle has elapsed.
+        assert!(!want_full_scan(true, FULL_SCAN_INTERVAL - 1));
+        assert!(want_full_scan(true, FULL_SCAN_INTERVAL));
+        // The scan throttle is far longer than the poll interval, so a burst of
+        // failed re-reads cannot turn into a burst of scans.
+        assert_eq!(FULL_SCAN_INTERVAL, 300);
+        assert_eq!(REREAD_INTERVAL, 30);
+    }
+
+    #[test]
+    fn enemy_vis_line_parses_and_unknown_stays_none() {
+        // `vis` is what gates the aimbot on line of sight; a player with no vis
+        // line must read as "unknown" (not "occluded"), otherwise a stale file
+        // would silently disable the aimbot for everyone.
+        let text = "vis 7fee83fcc540 1\nvis 7fee6d3c4540 0\nbounds 7fee83fcc540 0.10 2.40\n";
+        let vis = parse_player_visibility(text);
+        assert_eq!(vis.get(&0x7fee83fcc540), Some(&true));
+        assert_eq!(vis.get(&0x7fee6d3c4540), Some(&false));
+        assert_eq!(vis.get(&0xdeadbeef), None);
+        assert_eq!(
+            wallbang::Visibility::from_flag(vis.get(&0xdeadbeef).copied()),
+            wallbang::Visibility::Unknown
+        );
     }
 
     #[test]
