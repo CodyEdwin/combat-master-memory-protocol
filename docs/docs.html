@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docs — cm-research</title>
+<meta name="description" content="Reference documentation for cm-research: the memory protocol, the recovered object layout, the CHAMS helper and the ESP/aimbot crates.">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html">cm-research</a>
+    <nav>
+      <a href="index.html">Overview</a>
+      <a href="tutorial.html">Tutorial</a>
+      <a href="docs.html" aria-current="page">Docs</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <h1>Documentation</h1>
+  <p class="lede">
+    Four reference documents ship with the project. They are the source of
+    truth for offsets, pointer chains and measured results — the site pages
+    summarise them.
+  </p>
+
+  <div class="cards">
+    <article class="card">
+      <h2><a href="PROTOCOL.html">PROTOCOL</a></h2>
+      <p>
+        The five-step external observer workflow: open a read-only handle,
+        enumerate modules from <code>/proc/&lt;pid&gt;/maps</code>, read memory
+        through a validated mapping table, walk pointers from IL2CPP static
+        roots, and interpret the bytes as structs. Includes the offline
+        capture workflow for low-RAM analysis.
+      </p>
+    </article>
+
+    <article class="card">
+      <h2><a href="FINDINGS.html">FINDINGS</a></h2>
+      <p>
+        The recovered runtime layout for this build (Unity <code>6000.3.29f1</code>,
+        IL2CPP metadata v39): the module table, <code>Il2CppClass</code> and
+        <code>FieldInfo</code> layout, the game-object roots and pointer chains,
+        and the decoded structs with the values observed live.
+      </p>
+    </article>
+
+    <article class="card">
+      <h2><a href="CHAMS.html">CHAMS</a></h2>
+      <p>
+        The in-process colouring helper: how the <code>GameClient.Update</code>
+        trampoline works, how per-part line of sight is resolved, the material
+        and colour-palette handling, the wireframe mode, its limitations and the
+        live validation log.
+      </p>
+    </article>
+
+    <article class="card">
+      <h2><a href="ESP_AIMBOT.html">ESP_AIMBOT</a></h2>
+      <p>
+        The external overlay and aimbot: world-to-screen projection, the ESP
+        boxes / health bars / tracers / radar, the ADS-only aimbot with its
+        anatomical aim-area presets, silent aim, the ADS stance toggle, the
+        in-game mod menu, and the full table of <code>/tmp</code> control files.
+      </p>
+    </article>
+  </div>
+
+  <h2>Host-lobby rules (<code>/tmp/cmaim_host_lobby</code>)</h2>
+  <p>
+    The opt-in host-lobby applier writes match rules into the live
+    <code>GameModeSystemCreationData</code> object. Create the file with
+    <code>key = value</code> lines; the applier re-reads it about once a second.
+    Delete the file to stop applying rules.
+  </p>
+
+  <div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>key</th><th>range</th><th>meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>max_players</code> (or <code>players</code>)</td><td>2–16</td><td>player cap; a bot slot is always kept</td></tr>
+      <tr><td><code>match_duration</code> (or <code>duration</code>)</td><td>0–7</td><td>raw <code>MatchDuration</code> enum index</td></tr>
+      <tr><td><code>bots</code> (or <code>bots_enabled</code>)</td><td>on / off</td><td>keep bots in the match (default on)</td></tr>
+      <tr><td><code>bots_difficulty</code> (or <code>bot_difficulty</code>)</td><td>1–5</td><td>bot difficulty; the in-game menu row wins over this key</td></tr>
+      <tr><td><code>score_multiplier</code></td><td>0.1–100</td><td>creation-data multiplier (inert in the live build — see the XP row instead)</td></tr>
+      <tr><td><code>free_run</code></td><td>on / off</td><td><code>IsFreeRunMode</code></td></tr>
+      <tr><td><code>disable_player_marker</code></td><td>on / off</td><td>player marker field</td></tr>
+      <tr><td><code>disable_zip_lines</code></td><td>on / off</td><td>zip-line field</td></tr>
+      <tr><td><code>enable_paramotors</code></td><td>on / off</td><td>paramotor field</td></tr>
+      <tr><td><code>forced_primary_weapon</code></td><td>-1–1000000</td><td>-1 means "not forced"</td></tr>
+      <tr><td><code>forced_secondary_weapon</code></td><td>-1–1000000</td><td>-1 means "not forced"</td></tr>
+      <tr><td><code>forced_lethal_weapon</code></td><td>-1–1000000</td><td>-1 means "not forced"</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <h2>Control files</h2>
+  <p>
+    Every setting the overlay, the aimbot and the in-process helper use lives in
+    a <code>/tmp</code> file. The in-game menu, the settings GUI and the CLI all
+    write the same files, so they stay in sync. The full table is in
+    <a href="ESP_AIMBOT.html">ESP_AIMBOT</a>; the ones the mod menu writes are:
+  </p>
+
+  <div class="table-wrap">
+  <table>
+    <thead>
+      <tr><th>path</th><th>written by</th><th>meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/tmp/cmaim_xp_mult_enabled</code></td><td>menu → XP page</td><td>XP multiplier on/off</td></tr>
+      <tr><td><code>/tmp/cmaim_xp_mult</code></td><td>menu → XP page</td><td>multiplier value (1–100)</td></tr>
+      <tr><td><code>/tmp/cmaim_bot_difficulty</code></td><td>menu → XP page</td><td>bot difficulty 1–5</td></tr>
+      <tr><td><code>/tmp/cmchams_visible_color</code></td><td>menu → CHAMS COLORS</td><td>in-sight colour, <code>#RRGGBB</code></td></tr>
+      <tr><td><code>/tmp/cmchams_occluded_color</code></td><td>menu → CHAMS COLORS</td><td>occluded colour, <code>#RRGGBB</code></td></tr>
+      <tr><td><code>/tmp/cmaim_chams_wireframe</code></td><td>menu → CHAMS COLORS</td><td>wireframe mode on/off</td></tr>
+      <tr><td><code>/tmp/cmaim_fov</code>, <code>/tmp/cmaim_smooth</code>, <code>/tmp/cmaim_sens</code>, <code>/tmp/cmaim_ads_min</code></td><td>menu → AIMBOT</td><td>aimbot tuning</td></tr>
+      <tr><td><code>/tmp/cmaim_silent</code>, <code>/tmp/cmaim_canted_ads</code></td><td>menu → AIMBOT</td><td>silent aim, ADS stance</td></tr>
+      <tr><td><code>/tmp/cmaim_aim_off</code>, <code>/tmp/cmaim_aim_debug</code></td><td>menu → SYSTEM</td><td>disable aimbot, aim debug HUD</td></tr>
+    </tbody>
+  </table>
+  </div>
+
+  <p class="note">
+    The markdown documents open directly from this directory, so the site can be
+    published straight from <code>docs/</code> with GitHub Pages.
+  </p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>
+      cm-research — MIT licensed. Built for offline analysis and research on
+      your own game client.
+    </p>
+  </div>
+</footer>
+
+</body>
+</html>

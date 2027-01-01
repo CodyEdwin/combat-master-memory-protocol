@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tutorial — cm-research</title>
+<meta name="description" content="Step-by-step: build cm-research, launch Combat Master with CHAMS, start the ESP/aimbot overlay, use the in-game menu, and set the host-lobby rules (XP multiplier, bot difficulty).">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html">cm-research</a>
+    <nav>
+      <a href="index.html">Overview</a>
+      <a href="tutorial.html" aria-current="page">Tutorial</a>
+      <a href="docs.html">Docs</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <h1>Tutorial</h1>
+  <p class="lede">
+    From a clean checkout to a running custom lobby. Everything here runs on
+    Linux x86_64 against <em>Combat Master</em> installed through Steam; the
+    workspace has <strong>zero external crates</strong>, so you only need a Rust
+    toolchain.
+  </p>
+
+  <div class="note">
+    <strong>Requirements:</strong> Rust (built here with 1.101), <code>gdb</code>
+    for the one-shot <code>dlopen</code> injection, <code>sudo</code> (the tools
+    open <code>/proc/&lt;pid&gt;/mem</code> and inject into the game process), a
+    running X display, and a Steam install of Combat Master. The offsets are
+    specific to game build <code>6000.3.29f1</code>.
+  </div>
+
+  <h2 id="build">1. Build</h2>
+  <pre><code>git clone https://github.com/CodyEdwin/combat-master-memory-protocol.git
+cd combat-master-memory-protocol
+make build        # cmread, chams/, overlay/ and cmaim/
+make test         # offline unit tests in all four crates
+make lint         # clippy --all-targets -- -D warnings
+make fmt-check    # rustfmt --check</code></pre>
+  <p>
+    <code>make build</code> produces four things:
+    <code>target/release/cmread</code> (the external protocol CLI),
+    <code>chams/target/release/libcmchams.so</code> (the in-process CHAMS
+    helper), <code>cmaim/target/release/cmaim</code> (ESP overlay + aimbot +
+    in-game menu) and <code>cmaim/target/release/cmaim-settings</code> (the
+    GTK4/TUI/CLI settings GUI). <code>overlay/</code> is a library linked into
+    <code>cmaim</code>, not a separate binary.
+  </p>
+
+  <h2 id="launch">2. Launch the game with CHAMS</h2>
+  <pre><code>bash scripts/cm.sh</code></pre>
+  <p>
+    The launcher starts Combat Master on display <code>:0</code>, waits until
+    the process has really loaded (RSS above ~1.2 GB — injecting earlier makes
+    the game die during IL2CPP init), injects
+    <code>libcmchams.so</code> with a single <code>dlopen</code> through
+    <code>gdb</code>, and then starts <code>cmaim</code> against the game PID.
+    It rebuilds any crate that changed first.
+  </p>
+  <p>Useful switches:</p>
+  <table>
+    <tr><th>switch</th><th>effect</th></tr>
+    <tr><td><code>CM_NO_CMAIM=1</code></td><td>CHAMS only — no external ESP/aimbot (bisects a hang to the in-process hook)</td></tr>
+    <tr><td><code>CMAIM_AUTOSTART=0</code></td><td>same idea, opposite default name</td></tr>
+    <tr><td><code>CMCHAMS_LOG=/path</code></td><td>where the CHAMS log goes (default <code>/tmp/cmchams.log</code>)</td></tr>
+  </table>
+  <p>
+    If the game is already running, <code>cm.sh</code> injects into the existing
+    process instead of starting a second one. Watch
+    <code>/tmp/cmchams.log</code> for <code>hook installed</code> — that is the
+    <code>GameClient.Update</code> trampoline going in.
+  </p>
+
+  <h2 id="menu">3. Open the in-game menu</h2>
+  <p>
+    <code>cmaim</code> draws the menu straight onto its transparent overlay, so
+    there is no second window and the game keeps focus.
+  </p>
+  <ul>
+    <li><strong>Open / close:</strong> while aiming down sights, press <strong>R3</strong>
+        (right-stick click). Keyboard fallback: <strong>F8</strong> or
+        <strong>Insert</strong> at any time.</li>
+    <li><strong>Move:</strong> D-pad or arrow keys. <strong>Select:</strong>
+        A / Enter. <strong>Back:</strong> B / Esc.
+        <strong>Adjust:</strong> left / right.</li>
+  </ul>
+  <p>The main page lists four pages:</p>
+  <table>
+    <tr><th>page</th><th>what it controls</th></tr>
+    <tr>
+      <td><strong>AIMBOT</strong></td>
+      <td>aim area preset (head / neck / chest / stomach / legs), target FOV,
+          smoothing, sensitivity, ADS threshold, silent aim, ADS mode
+          (regular / canted)</td>
+    </tr>
+    <tr>
+      <td><strong>CHAMS COLORS</strong></td>
+      <td>in-sight colour, occluded colour (palette cycles), wireframe mode</td>
+    </tr>
+    <tr>
+      <td><strong>XP MULTIPLIER</strong></td>
+      <td>the host-lobby score multiplier: on/off, the value
+          (x1&hellip;x100), and bot difficulty 1&ndash;5</td>
+    </tr>
+    <tr>
+      <td><strong>SYSTEM</strong></td>
+      <td>aimbot enabled, aim debug visuals, reset defaults, close menu</td>
+    </tr>
+  </table>
+  <p>
+    Every change is written immediately to a <code>/tmp</code> control file, so
+    the menu, the settings GUI and the CLI all stay in sync. See the
+    <a href="docs.html#control-files">control-file table</a>.
+  </p>
+
+  <h2 id="lobby">4. Set up the custom lobby</h2>
+  <p>
+    The host-lobby applier is <strong>opt-in</strong>: nothing is written to the
+    game until <code>/tmp/cmaim_host_lobby</code> exists. Create it with the
+    rules you want:
+  </p>
+  <pre><code>cat &gt; /tmp/cmaim_host_lobby &lt;&lt;'EOF'
+# host-lobby rules
+max_players = 10
+duration = 1
+bots = on
+bot_difficulty = 2
+score_multiplier = 100.0
+EOF</code></pre>
+  <table>
+    <tr><th>key</th><th>range</th><th>notes</th></tr>
+    <tr><td><code>max_players</code></td><td>2&ndash;16</td><td>always keeps a slot for bots</td></tr>
+    <tr><td><code>duration</code></td><td>0&ndash;7</td><td>raw <code>MatchDuration</code> enum index, not seconds</td></tr>
+    <tr><td><code>bots</code></td><td>on / off</td><td>default on; bots keep their normal AI and stay lethal</td></tr>
+    <tr><td><code>bot_difficulty</code></td><td>1&ndash;5</td><td>the in-game XP page row wins over this key while it exists</td></tr>
+    <tr><td><code>score_multiplier</code></td><td>0.1&ndash;100.0</td><td>default 1.0</td></tr>
+    <tr><td><code>free_run</code>, <code>disable_player_marker</code>, <code>disable_zip_lines</code>, <code>enable_paramotors</code></td><td>on / off</td><td>match flags</td></tr>
+    <tr><td><code>forced_primary_weapon</code>, <code>forced_secondary_weapon</code>, <code>forced_lethal_weapon</code></td><td>-1 / id</td><td><code>-1</code> = not forced</td></tr>
+  </table>
+  <p>
+    The applier runs about once a second from the CHAMS helper, reaches the live
+    <code>GameModeSystemCreationData</code> through a static-anchored pointer
+    chain (<code>BaseGameModeSystem.Ref</code> &rarr; live mode system &rarr;
+    <code>_creationData</code>) and never scans memory — a scan in the lobby is
+    exactly what the lag fix removed. Deleting the control file stops the
+    applier.
+  </p>
+  <div class="note">
+    <strong>Host-only, not empty:</strong> the lobby is made private through the
+    session access type, not by removing the bots. Bots are enabled and lethal
+    by design, so the match still plays out.
+  </div>
+
+  <h2 id="xp">5. The XP multiplier</h2>
+  <p>
+    The multiplier is applied by writing <code>_scoreMultiplier</code> on the
+    live <code>DistributePlayerScoreSystem</code> — resolved each pass through
+    <code>BaseGameModeSystem.Ref</code> &rarr; <code>_playerScoreSystem</code>,
+    and checked (klass plus its <code>_gameModeSystem</code> back-pointer)
+    before any byte is written. The instance is allocated per match, so set the
+    value <em>before</em> the match starts: the award is computed at the end.
+  </p>
+  <p>
+    A live skew line in <code>/tmp/cmchams.log</code> confirms it:
+  </p>
+  <pre><code>xp multiplier: wrote _scoreMultiplier@0x18 &lt;- 100 (was 1) on 0x7fe3cff13180 -&gt; read-back 100</code></pre>
+  <p>
+    Turning the toggle off restores <code>1.0</code>.
+  </p>
+
+  <h2 id="settings">6. The settings GUI (optional)</h2>
+  <pre><code>cmaim-settings            # GTK4 window
+cmaim-settings --tui      # terminal UI
+cmaim-settings --help     # CLI one-shots</code></pre>
+  <p>
+    It edits the same <code>/tmp</code> control files as the in-game menu, so
+    you can use either. The GUI runs as your desktop user while the game tools
+    run as root — the control files are written atomically with mode
+    <code>0666</code> so both sides can read and write them.
+  </p>
+
+  <h2 id="protocol">7. Inspect memory directly with cmread</h2>
+  <pre><code>sudo ./target/release/cmread --pid "$(pgrep -f CombatMaster.x86_64 | head -1)" modules
+sudo ./target/release/cmread --pid 12345 players -v
+sudo ./target/release/cmread --pid 12345 object 0x7fe3cff13180</code></pre>
+  <p>
+    <code>cmread</code> is the read-only protocol tool: <code>modules</code>,
+    <code>classes</code>, <code>show-class</code>, <code>fields</code>,
+    <code>statics</code>, <code>find-field</code>, <code>find-objects</code>,
+    <code>object</code> and <code>players</code>. It also works against an
+    offline dump (<code>--dir</code>), which is the low-RAM workflow. Full command
+    list and outputs: <a href="docs.html#protocol">PROTOCOL.md</a>.
+  </p>
+
+  <h2 id="troubleshoot">8. If something is off</h2>
+  <table>
+    <tr><th>symptom</th><th>check</th></tr>
+    <tr>
+      <td>no wall colouring</td>
+      <td><code>grep "hook installed" /tmp/cmchams.log</code>; if empty, the
+          injection missed — re-run <code>scripts/cm.sh</code></td>
+    </tr>
+    <tr>
+      <td>dirty game, no ESP</td>
+      <td>the game rebuilds a stale overlay; restart the game, then re-run the launcher</td>
+    </tr>
+    <tr>
+      <td>menu will not open</td>
+      <td>press <strong>F8</strong> (keyboard fallback) — R3 only works while aiming down sights</td>
+    </tr>
+    <tr>
+      <td>lobby rules not applied</td>
+      <td><code>ls -l /tmp/cmaim_host_lobby</code>; the file must exist and be readable</td>
+    </tr>
+    <tr>
+      <td>XP unchanged</td>
+      <td>the multiplier must be set before the match ends; check the
+          <code>xp multiplier: wrote</code> log line</td>
+    </tr>
+  </table>
+
+  <p class="page-nav">
+    <a href="index.html">&larr; Overview</a>
+    <a href="docs.html">Docs &rarr;</a>
+  </p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>cm-research &middot; MIT licensed &middot; <a href="https://github.com/CodyEdwin/combat-master-memory-protocol">GitHub</a></p>
+  </div>
+</footer>
+
+</body>
+</html>

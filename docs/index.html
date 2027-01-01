@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cm-research — Combat Master memory protocol, CHAMS, ESP &amp; aimbot</title>
+<meta name="description" content="cm-research: an external memory-inspection protocol for Combat Master (Unity IL2CPP, Linux x86_64) plus its companion CHAMS colouring helper, transparent ESP overlay, ADS aimbot, in-game mod menu and host-lobby rules.">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="wrap">
+    <a class="brand" href="index.html">cm-research</a>
+    <nav>
+      <a href="index.html" aria-current="page">Overview</a>
+      <a href="tutorial.html">Tutorial</a>
+      <a href="docs.html">Docs</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section class="hero">
+    <h1>Combat Master, read from the outside.</h1>
+    <p class="lede">
+      <strong>cm-research</strong> is a four-crate Rust workspace for
+      <em>Combat Master</em> on Linux x86_64 (Unity <code>6000.3.29f1</code>,
+      IL2CPP metadata v39). It implements a validated external
+      memory-inspection protocol — open a handle, enumerate modules, read
+      memory, walk pointers, decode structs — and builds four optional helpers
+      on top of it.
+    </p>
+    <p class="badges">
+      <span class="badge">Rust</span>
+      <span class="badge">zero external crates</span>
+      <span class="badge">MIT</span>
+      <span class="badge">read-only protocol</span>
+    </p>
+    <p class="cta">
+      <a class="button" href="tutorial.html">Read the tutorial</a>
+      <a class="button ghost" href="docs.html">Browse the docs</a>
+    </p>
+  </section>
+
+  <section>
+    <h2>What it does</h2>
+    <div class="cards">
+
+      <article class="card">
+        <h3><code>cmread</code> — memory protocol</h3>
+        <p>
+          A read-only external memory-inspection tool and protocol. Enumerates
+          modules from <code>/proc/&lt;pid&gt;/maps</code>, reads memory through a
+          validated mapping table, recovers IL2CPP classes and static roots, and
+          walks them to live game objects.
+        </p>
+        <ul class="ticks">
+          <li><code>modules</code>, <code>maps</code>, <code>classes</code>, <code>fields</code>, <code>statics</code></li>
+          <li><code>find-objects</code>, <code>object</code>, <code>players</code>, <code>dump</code></li>
+          <li>Offline mode: analyse a captured dump with no game running</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h3>CHAMS — part-by-part colouring</h3>
+        <p>
+          An in-process <code>cdylib</code> that hooks the Unity main thread
+          through the validated IL2CPP API table and recolours each
+          <code>SkinnedMeshRenderer</code> material per body part.
+        </p>
+        <ul class="ticks">
+          <li>Green when that part is in line of sight</li>
+          <li>Red when that part is behind geometry</li>
+          <li>Optional wireframe mode, live colour cycling</li>
+          <li>Publishes the real render camera pose and player skeletons</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h3>ESP overlay + aimbot</h3>
+        <p>
+          A transparent, click-through X11 ARGB overlay with world&rarr;screen
+          projection, driven by the state the CHAMS helper publishes.
+        </p>
+        <ul class="ticks">
+          <li>Enemy boxes, health bars, head markers, tracers</li>
+          <li>Top-left radar that rotates with camera yaw</li>
+          <li>ADS-only aimbot with anatomical aim presets, FOV, smoothing</li>
+          <li>Silent aim (bullet redirect, view untouched) and canted-ADS mode</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h3>In-game mod menu</h3>
+        <p>
+          Drawn directly on the overlay — no external window, no game input
+          grab. Driven by controller D-pad or arrow keys.
+        </p>
+        <ul class="ticks">
+          <li><code>MAIN MENU</code> &rarr; AIMBOT / CHAMS COLORS / XP MULTIPLIER / SYSTEM</li>
+          <li>Every change writes the same <code>/tmp</code> control files the CLI uses</li>
+          <li>Opens with ADS + R3, or <code>F8</code>/<code>Insert</code> anywhere</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h3>Host-lobby rules</h3>
+        <p>
+          An opt-in applier that writes host match rules straight into the live
+          <code>GameModeSystemCreationData</code> object, reached by a
+          static-anchored pointer chain (never an arena scan).
+        </p>
+        <ul class="ticks">
+          <li>Player cap, match duration, bots on/off</li>
+          <li>Bot difficulty <code>1</code>&ndash;<code>5</code></li>
+          <li>Score multiplier, free-run, forced weapons</li>
+          <li>Bots stay enabled and lethal by design</li>
+        </ul>
+      </article>
+
+      <article class="card">
+        <h3>XP multiplier</h3>
+        <p>
+          Writes <code>_scoreMultiplier</code> (+0x18) on the live
+          <code>DistributePlayerScoreSystem</code>, resolved per match through
+          the mode system's own pointer.
+        </p>
+        <ul class="ticks">
+          <li>Set from the XP page of the in-game menu</li>
+          <li>Ladder <code>x1 &rarr; x100</code>, toggleable off (restores 1.0)</li>
+          <li>Re-resolved every pass: the object is allocated fresh per match</li>
+        </ul>
+      </article>
+
+    </div>
+  </section>
+
+  <section>
+    <h2>How it fits together</h2>
+    <pre class="diagram">  Combat Master (Unity IL2CPP)
+        │
+        ├── cmread ────────── external, read-only: /proc/&lt;pid&gt;/mem + maps
+        │                     modules → classes → statics → objects → structs
+        │
+        └── chams (in-process cdylib, hooks GameClient.Update)
+              │   recolours player materials per body part (LOS / occluded)
+              │   publishes camera pose, player bounds, skeletons, LOS
+              │   applies host-lobby rules + XP multiplier
+              │
+              ▼  /tmp/cm_camera_state.txt · cm_players_state.txt · cm_player_bounds.txt
+        cmaim (transparent X11 overlay)
+              │   ESP boxes · health bars · tracers · radar · in-game menu
+              │   ADS aimbot · silent aim · canted ADS
+              └─ written control files: /tmp/cmaim_*  →  read by chams + cmaim</pre>
+    <p class="muted">
+      Both helpers are opt-in through <code>/tmp/cmaim_*</code> control files, so
+      nothing is applied unless the file exists or the menu writes it.
+    </p>
+  </section>
+
+  <section>
+    <h2>Repository layout</h2>
+    <table class="table">
+      <thead><tr><th>path</th><th>what it is</th></tr></thead>
+      <tbody>
+        <tr><td><code>src/</code></td><td><code>cmread</code> — the external memory protocol tool</td></tr>
+        <tr><td><code>chams/</code></td><td>in-process colouring / hook helper (<code>libcmchams.so</code>)</td></tr>
+        <tr><td><code>overlay/</code></td><td>transparent click-through X11 overlay primitives</td></tr>
+        <tr><td><code>cmaim/</code></td><td>ESP drawing, aimbot, in-game menu, settings GUI</td></tr>
+        <tr><td><code>scripts/</code></td><td>launcher (<code>cm.sh</code>), release packager, reports</td></tr>
+        <tr><td><code>docs/</code></td><td>protocol, findings and module docs (and this site)</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="note">
+    <h2>Scope and honesty</h2>
+    <p>
+      The protocol is <strong>read-only</strong> against the game process. The
+      companion helpers write only the fields documented in
+      <a href="ESP_AIMBOT.html">ESP_AIMBOT</a> and
+      <a href="CHAMS.html">CHAMS</a>, and each write is logged with the value
+      read back afterwards. Things that were measured and did <em>not</em> work
+      are recorded too — for example shooting through walls, and the
+      creation-data <code>ScoreMultiplier</code> field proving inert.
+    </p>
+    <p class="muted">
+      Built and validated against one specific game build (Unity 6000.3.29f1).
+      Offsets are build-specific and are documented as such.
+    </p>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="wrap">
+    <p>cm-research &middot; MIT licence &middot; <a href="tutorial.html">tutorial</a> &middot; <a href="docs.html">docs</a></p>
+  </div>
+</footer>
+
+</body>
+</html>
