@@ -185,6 +185,14 @@ const PERF_REPORT_FRAMES: u32 = 120;
 /// natural rate.
 const LOOP_PERIOD_MS: u64 = 4;
 
+/// How long an X11 input poll is reused before the server is queried again.
+///
+/// `XQueryPointer`/`XQueryKeymap` are synchronous round-trips; polling them
+/// at the full 220 Hz loop rate cost more than the aim math itself. A human
+/// button cannot change meaningfully in 8 ms, so the poll is throttled to
+/// that interval while the loop still runs at full speed.
+const XPOLL_TTL_MS: u64 = 8;
+
 /// How long the `/tmp` control files are cached before being re-read.
 ///
 /// They change only when the in-game menu writes them or a human edits them,
@@ -1556,6 +1564,9 @@ fn main() {
     // Cached `/tmp/cmaim_*` control values, refreshed on CONTROL_TTL_MS
     // instead of being re-read from the filesystem every frame.
     let mut controls = Controls::default();
+    // Throttled combined X11 input poll (see XPOLL_TTL_MS).
+    let mut xpoll = x11::Poll::default();
+    let mut xpoll_at: Option<Instant> = None;
     let mut aim_lock: Option<u64> = None;
     // XP Lobby unattended play (opt-in via /tmp/cmaim_xp_lobby).
     let mut xp_autoplay = xplobby::AutoPlay::new(xplobby::Config::default());
@@ -1623,18 +1634,22 @@ fn main() {
         let pad_buttons = gamepad.menu_buttons();
         let pad_trigger = gamepad.left_trigger_down().unwrap_or(false);
         let pad_fire = gamepad.right_trigger_down().unwrap_or(false);
-        let mouse_trigger = input
-            .as_mut()
-            .and_then(|i| unsafe { i.right_button_down() })
-            .unwrap_or(false);
-        let mouse_fire = input
-            .as_mut()
-            .and_then(|i| unsafe { i.left_button_down() })
-            .unwrap_or(false);
-        let keys = input
-            .as_mut()
-            .map(|i| unsafe { i.menu_keys() })
-            .unwrap_or_default();
+        // One combined X11 poll (a single XQueryPointer + XQueryKeymap)
+        // instead of three separate synchronous round-trips per frame, and
+        // only on a short TTL: a human button cannot change meaningfully in
+        // 8 ms, so at 220 fps this saved ~110 round-trips/second.
+        let xpoll_due = xpoll_at
+            .map(|t| t.elapsed().as_millis() as u64 >= XPOLL_TTL_MS)
+            .unwrap_or(true);
+        if xpoll_due {
+            if let Some(i) = input.as_mut() {
+                xpoll = unsafe { i.poll() };
+            }
+            xpoll_at = Some(Instant::now());
+        }
+        let mouse_trigger = xpoll.right.unwrap_or(false);
+        let mouse_fire = xpoll.left.unwrap_or(false);
+        let keys = xpoll.keys;
         let local = players.iter().find(|p| p.is_local);
         let ads_held = pad_trigger
             || mouse_trigger

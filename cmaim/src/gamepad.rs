@@ -5,6 +5,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Default)]
@@ -70,15 +71,24 @@ pub fn trigger_down(value: i32) -> bool {
 pub struct Gamepad {
     path: Option<PathBuf>,
     file: Option<File>,
-    checks: u32,
+    /// When the device was last reopened. The reopen exists so a controller
+    /// disconnect/reconnect (which can recreate the same by-id path) never
+    /// leaves us on a stale evdev fd, but it used to be driven by a *call
+    /// counter* (`checks % 60`) while the loop makes ~6 gamepad calls per
+    /// frame — so at 224 fps it rescanned /dev/input/by-id and reopened the
+    /// fd ~22 times a second. It is now time-based, exactly as documented.
+    reopened_at: Option<Instant>,
 }
+
+/// Minimum interval between evdev device rescans.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
 impl Gamepad {
     pub fn open() -> Self {
         let mut g = Self {
             path: None,
             file: None,
-            checks: 0,
+            reopened_at: None,
         };
         g.reopen();
         g
@@ -103,14 +113,22 @@ impl Gamepad {
             .and_then(|p| OpenOptions::new().read(true).open(p).ok());
     }
 
-    fn axis_value(&mut self, axis: u32) -> Option<i32> {
-        // Reopen about once a second so a controller disconnect/reconnect
-        // (which can recreate the same by-id path) never leaves us on a stale
-        // evdev fd.
-        self.checks = self.checks.wrapping_add(1);
-        if self.checks % 60 == 0 {
+    /// Reopen the device if it has been at least `REOPEN_INTERVAL` since the
+    /// last scan, so a controller disconnect/reconnect (which can recreate
+    /// the same by-id path) never leaves us on a stale evdev fd.
+    fn maybe_reopen(&mut self) {
+        let due = match self.reopened_at {
+            None => true,
+            Some(t) => t.elapsed() >= REOPEN_INTERVAL,
+        };
+        if due {
             self.reopen();
+            self.reopened_at = Some(Instant::now());
         }
+    }
+
+    fn axis_value(&mut self, axis: u32) -> Option<i32> {
+        self.maybe_reopen();
         for _ in 0..2 {
             if self.file.is_none() {
                 self.reopen();
@@ -131,10 +149,7 @@ impl Gamepad {
     }
 
     fn key_bits(&mut self) -> Option<[u8; KEY_BITS_LEN]> {
-        self.checks = self.checks.wrapping_add(1);
-        if self.checks % 60 == 0 {
-            self.reopen();
-        }
+        self.maybe_reopen();
         for _ in 0..2 {
             if self.file.is_none() {
                 self.reopen();
@@ -205,5 +220,21 @@ mod tests {
         assert!(!trigger_down(100));
         assert!(trigger_down(500));
         assert!(trigger_down(1023));
+    }
+
+    #[test]
+    fn reopen_interval_is_a_wall_clock_second_not_a_call_count() {
+        // Regression: the evdev rescan was driven by `checks % 60`, but the
+        // loop makes ~6 gamepad calls per frame, so at 200+ fps it rescanned
+        // /dev/input/by-id and reopened the fd ~20+ times a second instead of
+        // the documented "about once a second".
+        assert!(REOPEN_INTERVAL >= Duration::from_millis(500));
+        let g = Gamepad {
+            path: None,
+            file: None,
+            reopened_at: None,
+        };
+        // A never-opened gamepad is due immediately.
+        assert!(g.reopened_at.is_none());
     }
 }

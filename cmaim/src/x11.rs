@@ -61,6 +61,21 @@ extern "C" {
     ) -> c_int;
 }
 
+/// Mouse buttons from one `XQueryPointer` round-trip.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct MouseButtons {
+    pub left: bool,
+    pub right: bool,
+}
+
+/// Everything the hot loop needs from the X server, from one combined poll.
+#[derive(Clone, Copy, Default)]
+pub struct Poll {
+    pub left: Option<bool>,
+    pub right: Option<bool>,
+    pub keys: MenuKeys,
+}
+
 /// Polled keyboard menu state (edge detection is done by the menu input tracker).
 #[derive(Clone, Copy, Default)]
 pub struct MenuKeys {
@@ -91,6 +106,26 @@ const BUTTON3_MASK: c_uint = 1 << 10;
 
 pub struct XInput {
     display: *mut Display,
+    /// Keycodes resolved once at open. `XKeysymToKeycode` is a synchronous X
+    /// server round-trip and the hot loop called it ~10 times per frame for
+    /// the menu key checks; the mapping is fixed for the life of the display
+    /// connection, so it is looked up a single time instead.
+    keycodes: MenuKeycodes,
+}
+
+/// Pre-resolved keycodes for the menu keys polled every frame.
+#[derive(Clone, Copy, Default)]
+struct MenuKeycodes {
+    f8: c_uint,
+    insert: c_uint,
+    up: c_uint,
+    down: c_uint,
+    left: c_uint,
+    right: c_uint,
+    ret: c_uint,
+    space: c_uint,
+    escape: c_uint,
+    backspace: c_uint,
 }
 
 unsafe impl Send for XInput {}
@@ -104,7 +139,21 @@ impl XInput {
         if dpy.is_null() {
             return Err(format!("XOpenDisplay({display_name}) failed"));
         }
-        Ok(Self { display: dpy })
+        Ok(Self {
+            display: dpy,
+            keycodes: MenuKeycodes {
+                f8: XKeysymToKeycode(dpy, XK_F8),
+                insert: XKeysymToKeycode(dpy, XK_INSERT),
+                up: XKeysymToKeycode(dpy, XK_UP),
+                down: XKeysymToKeycode(dpy, XK_DOWN),
+                left: XKeysymToKeycode(dpy, XK_LEFT),
+                right: XKeysymToKeycode(dpy, XK_RIGHT),
+                ret: XKeysymToKeycode(dpy, XK_RETURN),
+                space: XKeysymToKeycode(dpy, XK_SPACE),
+                escape: XKeysymToKeycode(dpy, XK_ESCAPE),
+                backspace: XKeysymToKeycode(dpy, XK_BACKSPACE),
+            },
+        })
     }
 
     pub unsafe fn relative_motion(&mut self, dx: i32, dy: i32) {
@@ -139,6 +188,16 @@ impl XInput {
     }
 
     unsafe fn button_down(&mut self, mask_bit: c_uint) -> Option<bool> {
+        self.pointer_mask().map(|mask| (mask & mask_bit) != 0)
+    }
+
+    /// One XQueryPointer round-trip returning the raw button mask.
+    ///
+    /// `XQueryPointer` is a synchronous X server round-trip, so calling it
+    /// separately for each button made every frame cost two round-trips for
+    /// the fire/aim state alone. `poll_pointer` reads the mask once and
+    /// derives both buttons from it.
+    unsafe fn pointer_mask(&mut self) -> Option<c_uint> {
         if self.display.is_null() {
             return None;
         }
@@ -159,14 +218,78 @@ impl XInput {
         if ok == 0 {
             None
         } else {
-            Some((mask & mask_bit) != 0)
+            Some(mask)
         }
+    }
+
+    /// Both mouse buttons from a single `XQueryPointer` round-trip.
+    /// `None` when the display is unavailable.
+    pub unsafe fn poll_buttons(&mut self) -> Option<MouseButtons> {
+        self.pointer_mask().map(|mask| MouseButtons {
+            left: (mask & BUTTON1_MASK) != 0,
+            right: (mask & BUTTON3_MASK) != 0,
+        })
     }
 
     /// Query the X server's current pointer button mask; true when the right
     /// mouse button (Button3) is physically held.
     pub unsafe fn right_button_down(&mut self) -> Option<bool> {
         self.button_down(BUTTON3_MASK)
+    }
+
+    /// One combined X server round-trip for every per-frame mouse/keyboard
+    /// state the loop needs.
+    ///
+    /// The hot loop used to make three separate synchronous round-trips per
+    /// frame (two `XQueryPointer` calls — one per button — plus
+    /// `XQueryKeymap`). At 200+ fps those round-trips were the single most
+    /// expensive phase of the frame (`input` measured 1.6 ms of a 4.6 ms
+    /// frame). One `XQueryPointer` already returns the whole button mask, so
+    /// the two button queries collapse into it.
+    pub unsafe fn poll(&mut self) -> Poll {
+        let mut poll = Poll::default();
+        if self.display.is_null() {
+            return poll;
+        }
+        let root = XDefaultRootWindow(self.display);
+        let (mut rr, mut cr, mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0, 0, 0);
+        let mut mask: c_uint = 0;
+        let ok = XQueryPointer(
+            self.display,
+            root,
+            &mut rr,
+            &mut cr,
+            &mut rx,
+            &mut ry,
+            &mut wx,
+            &mut wy,
+            &mut mask,
+        );
+        if ok != 0 {
+            poll.right = Some((mask & BUTTON3_MASK) != 0);
+            poll.left = Some((mask & BUTTON1_MASK) != 0);
+        }
+        let mut map = [0 as c_char; 32];
+        if XQueryKeymap(self.display, map.as_mut_ptr()) != 0 {
+            let keycodes = self.keycodes;
+            let down = |kc: c_uint| -> bool {
+                let kc = kc as usize;
+                if kc == 0 || kc >= 256 {
+                    return false;
+                }
+                (map[kc / 8] as u8 & (1 << (kc % 8))) != 0
+            };
+            poll.keys = MenuKeys {
+                toggle: down(keycodes.f8) || down(keycodes.insert),
+                up: down(keycodes.up),
+                down: down(keycodes.down),
+                left: down(keycodes.left),
+                right: down(keycodes.right),
+                select: down(keycodes.ret) || down(keycodes.space),
+                back: down(keycodes.escape) || down(keycodes.backspace),
+            };
+        }
+        poll
     }
 
     /// True when the left mouse button (Button1, fire) is physically held.
