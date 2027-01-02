@@ -1,0 +1,127 @@
+# Host-only custom lobby (CoD-style "XP lobby")
+
+What the game exposes for a host-created custom match in Combat Master, and the
+opt-in path that applies host-chosen match rules to the live lobby.
+
+Everything below is taken from live runs (`cmread` against the running game) and
+from `research/` dumps; anything not yet seen live is marked **NOT LIVE-VERIFIED**.
+
+## Where the host's match rules live
+
+`CombatMaster.Battle.ProtocolTokens.GameModeSystemCreationData` — the object the
+client sends when the host starts a custom game.
+
+Pointer chain, anchored on a static so no arena scan is involved:
+
+```
+BaseGameModeSystem.*class* → static_fields (0xb8)
+  → static `Ref` +0x00        (the live mode system, e.g. KCGameModeSystem)
+  → `_creationData` +0x50     (GameModeSystemCreationData*)
+```
+
+| offset | field | notes |
+|---:|---|---|
+| 0x24 | `MaxPlayers` | u8 |
+| 0x28 | `MatchDuration` | i32, a raw enum index (not a count) |
+| 0x2c | `DisableBot` | bool |
+| 0x2d | `DisablePlayerMarker` | bool |
+| 0x2e | `DisableZipLines` | bool |
+| 0x2f | `EnableParamotors` | bool |
+| 0x38 | `BotsDifficulty` | u8 |
+| 0x3c | `ScoreMultiplier` | f32 |
+| 0x40 | `IsFreeRunMode` | bool |
+| 0x44 | `ForcedPrimaryWeapon` | i32 (`-1` = not forced) |
+| 0x48 | `ForcedSecondaryWeapon` | i32 |
+| 0x4c | `ForcedLethalWeapon` | i32 |
+
+`GameModeSystemCreationData` is allocated **fresh per match**: after a match ends
+and a new one starts, the live object is at a new address and the old instances
+stay in the heap with their last-written values. The applier therefore re-walks
+the static chain on every apply and klass-checks the candidate against the
+resolved `GameModeSystemCreationData` class before writing any byte.
+
+The end-of-match award multiplier the XP page edits is a different field:
+`DistributePlayerScoreSystem._scoreMultiplier` (+0x18).
+
+## The host-only flag
+
+The private-room mechanism was confirmed live in a real private lobby
+(`Play → private lobby → "waiting for player" → Start`, players=10):
+
+- `CombatMaster.Client.Integrations.GameRoomData` `@+0x24` `_isPublicGame` is the
+  live host-only flag. A private host lobby reads `_isPublicGame=false`;
+  `_disableBots=false` (bots stay), `_extendedMaxPlayers`, `_disablePlayerMarker`,
+  `_isFreeRunMode` etc. are the same rules the creation data carries.
+- The private "waiting for player" screen creates **nothing**: probing there
+  returned the same all-zero results as the main menu. The room/session only
+  exists once the host presses START.
+- Supporting keys: `CombatMaster.RoomPropertyConstants` statics are the PlayFab
+  room-property *keys* `Version`, `AccessType`, `MatchId`, `Platform`,
+  `MatchLeague`, `CreatedAt`; `PlayFabManager` has the static key
+  `DisablePublicRoomKey`.
+
+Two dead ends — do **not** chase them:
+
+- `CombatMaster.Battle.ServerConfigInfo` (`SessionAccessType` @0x38,
+  `IsCustomGame` @0x44) is **all-zero even inside a match**; it is not the live
+  access path.
+- `SessionAccessType` does not exist as a scannable class (0 matches in the live
+  class scan and in `research/classes_full.txt`).
+
+Bots keep their normal AI: nothing in this path touches `PlayerAI` or
+`MatchInfo.AiBrainType`, and `MaxPlayers` is never squeezed to 1 to fake
+"host-only" — that would drop the bots.
+
+## Control file and applier (opt-in)
+
+`chams/src/lobby.rs` is the pure half (parse → clamp → byte writes); the live
+half is `Chams::apply_host_lobby()` in `chams/src/chams.rs`, which runs from
+`on_frame()` after `apply_cheats()`, throttled to `LOBBY_APPLY_INTERVAL` ticks,
+and only while the control file exists:
+
+```
+/tmp/cmaim_host_lobby
+```
+
+Rules are `key=value`, `#` comments. Unknown keys and unparsable values fall back
+to the default (a normal private bot match), and the parsed rules are always
+clamped:
+
+| key (aliases) | default | notes |
+|---|---|---|
+| `max_players` (`players`) | 10 | clamped to 2..16; never below 2 so a bot slot exists |
+| `match_duration` (`duration`) | 1 | clamped to 0..7 |
+| `bots` (`bots_enabled`, `enable_bots`) | on | only an explicit `off` writes `DisableBot=true` |
+| `bots_difficulty` (`bot_difficulty`, `difficulty`) | 2 | clamped 1..5; the in-game XP page value wins when present |
+| `score_multiplier` (`xp_multiplier`, `multiplier`) | 1.0 | clamped 0.1..100 |
+| `free_run` (`is_free_run_mode`) | false | |
+| `disable_player_marker` (`player_marker`) | true | |
+| `disable_zip_lines` (`zip_lines`) | false | |
+| `enable_paramotors` (`paramotors`) | false | |
+| `forced_primary_weapon` (`primary_weapon`) | -1 | negative = not forced |
+| `forced_secondary_weapon` (`secondary_weapon`) | -1 | |
+| `forced_lethal_weapon` (`lethal_weapon`) | -1 | |
+
+The applier reads the live object, computes the minimal write list
+(`LobbyRules::writes`), writes only changed bytes, logs each
+`FieldWrite::describe()`, re-reads and logs the read-back, and logs once if the
+read-back is implausible (`LobbySnapshot::is_plausible`). An unchanged lobby
+yields an empty write list, so it is a no-op that only logs real changes.
+
+Removing the control file stops the applier and logs that it did.
+
+## Status
+
+| item | state |
+|---|---|
+| host-rule object and offsets | verified live |
+| pointer chain (static-anchored), applier, read-back | implemented, unit-tested |
+| host-only flag (`GameRoomData._isPublicGame`) | verified live in a private lobby |
+| control-file rules applied during a match | **NOT LIVE-VERIFIED** with the final applier |
+| XP effect of the multiplier vs a baseline match | **NOT LIVE-VERIFIED** |
+| create-lobby → start → play → requeue driven without a human | **NOT LIVE-VERIFIED** |
+| no human matchmaking joins while bots still spawn | **NOT LIVE-VERIFIED** |
+
+Live verification needs the game running (`bash scripts/cm.sh`), a team or FFA
+match, and the `/tmp/cmchams.log` lines `host lobby: creation data at ...`,
+`wrote ...` and the read-back.
