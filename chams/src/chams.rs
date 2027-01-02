@@ -43,6 +43,10 @@ const OFF_CAMERA_FOV: usize = 0x248;
 type CameraPose = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32);
 const OFF_PLAYER_HEALTH: usize = 0xb8;
 const OFF_PLAYER_POSITION: usize = 0x110;
+/// `PlayerRoot._playerMovement` (PlayerMovement*) — the per-player gravity knob
+/// `_gravityForce` lives at +0xc8 inside it (docs/FINDINGS.md).
+const OFF_PLAYER_MOVEMENT: usize = 0xb0;
+const OFF_MOVEMENT_GRAVITY: usize = 0xc8;
 /// PlayerRoot._cachedPlayerData (Photon.Bolt.NetPlayerData*), the identity the
 /// scoreboard team lists contain (docs/FINDINGS.md § Team).
 const OFF_PLAYER_CACHED_PLAYER_DATA: usize = 0x150;
@@ -343,6 +347,13 @@ pub struct Chams {
     /// Last host-lobby rule text applied, so the control file is re-read only
     /// when it changes and the log does not repeat on an unchanged lobby.
     last_lobby_rules: Option<String>,
+    /// Last tick the low-gravity applier ran.
+    last_gravity_tick: u64,
+    /// True while a gravity modifier is being applied.
+    gravity_active: bool,
+    /// `PlayerMovement*` -> the game's own `_gravityForce` value, captured
+    /// before the first write so repeated applies never compound.
+    gravity_base: HashMap<usize, f32>,
     /// Tick of the last host-lobby applier run.
     last_lobby_tick: u64,
     /// True once the applier has logged that it found the live creation data.
@@ -736,6 +747,9 @@ impl Chams {
             team_type_handles: Vec::new(),
             last_xp_mult: None,
             last_lobby_rules: None,
+            last_gravity_tick: 0,
+            gravity_active: false,
+            gravity_base: HashMap::new(),
             last_lobby_tick: 0,
             lobby_target_logged: false,
             lobby_active: false,
@@ -821,6 +835,9 @@ impl Chams {
         // reaches the live creation data through a static-anchored pointer
         // chain so it never adds an arena scan to the frame.
         self.apply_host_lobby();
+        // Low-gravity host modifier: opt-in (`/tmp/cmaim_gravity`), throttled,
+        // and applied to every live player's own `_gravityForce`.
+        self.apply_gravity();
         self.apply_xp_multiplier();
         if self.ticks % 60 == 0 {
             self.refresh_colors();
@@ -1232,6 +1249,90 @@ impl Chams {
                 after.bots_difficulty,
                 after.score_multiplier
             ));
+        }
+    }
+
+    /// Apply the low-gravity host modifier from `/tmp/cmaim_gravity`.
+    ///
+    /// Gravity is NOT a creation-data field (its fields stop at
+    /// `ForcedLethalWeapon` +0x4c): the only per-player knob is
+    /// `PlayerMovement._gravityForce` (+0xc8), reachable from
+    /// `PlayerRoot._playerMovement` (+0xb0). Every live player's movement is
+    /// walked through `PlayerRoot.AllPlayers`, so host and bots share the
+    /// modifier and a low-gravity lobby plays the same for everyone.
+    ///
+    /// The factor is applied to the game's OWN value, captured the first time a
+    /// movement object is seen and kept in `gravity_base`, so a repeated apply
+    /// pass can never compound (0.35 of 0.35 of ...). The capture is dropped
+    /// when the control file goes away, so turning the modifier off leaves the
+    /// game's original value behind.
+    unsafe fn apply_gravity(&mut self) {
+        let enabled = std::path::Path::new(crate::gravity::CONTROL_PATH).exists();
+        if !enabled {
+            if self.gravity_active {
+                self.gravity_active = false;
+                self.gravity_base.clear();
+                log_line("gravity: control file removed, modifier no longer applied");
+            }
+            return;
+        }
+        if self.last_gravity_tick != 0
+            && self.ticks.saturating_sub(self.last_gravity_tick) < LOBBY_APPLY_INTERVAL
+        {
+            return;
+        }
+        self.last_gravity_tick = self.ticks;
+        let text = std::fs::read_to_string(crate::gravity::CONTROL_PATH).unwrap_or_default();
+        let rules = crate::gravity::GravityRules::parse(&text);
+        if rules.is_noop() {
+            log_once(
+                "gravity-noop",
+                "gravity: control file present but factor is 1.0, nothing is written",
+            );
+            return;
+        }
+        self.gravity_active = true;
+        let players = self.read_players();
+        let mut written = 0usize;
+        for p in players {
+            let movement = *((p as *const u8).add(OFF_PLAYER_MOVEMENT) as *const *mut c_void);
+            if movement.is_null() || !is_alive(movement) {
+                continue;
+            }
+            let key = movement as usize;
+            // The game's own value: captured once per movement object, before
+            // our first write, so the factor never compounds.
+            let current = *((movement as *const u8).add(OFF_MOVEMENT_GRAVITY) as *const f32);
+            let base = match self.gravity_base.get(&key) {
+                Some(&b) => b,
+                None => {
+                    if !current.is_finite() || current <= 0.0 {
+                        continue;
+                    }
+                    self.gravity_base.insert(key, current);
+                    current
+                }
+            };
+            let Some(want) = rules.scaled_gravity(base) else {
+                continue;
+            };
+            if (current - want).abs() <= 1e-6 {
+                continue;
+            }
+            std::ptr::write_volatile(
+                (movement as *mut u8).add(OFF_MOVEMENT_GRAVITY) as *mut f32,
+                want,
+            );
+            written += 1;
+        }
+        if written > 0 {
+            log_once(
+                "gravity-applied",
+                &format!(
+                    "gravity: wrote _gravityForce for {written} player movement(s) (factor {:.3})",
+                    rules.gravity_factor
+                ),
+            );
         }
     }
 

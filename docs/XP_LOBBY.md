@@ -110,6 +110,30 @@ yields an empty write list, so it is a no-op that only logs real changes.
 
 Removing the control file stops the applier and logs that it did.
 
+## Low gravity (and super jump)
+
+Gravity is **not** a `GameModeSystemCreationData` field — its fields stop at
+`ForcedLethalWeapon` (+0x4c) — so this is a per-player modifier, not a lobby rule.
+
+- The only per-player gravity knob is `PlayerMovement._gravityForce` (f32 @0xc8),
+  reached through `PlayerRoot._playerMovement` (+0xb0). Every live player's movement
+  object is walked from `PlayerRoot.AllPlayers`, so the host and the bots share the
+  modifier.
+- The applier (`Chams::apply_gravity`) takes a **factor** from the opt-in control file
+  `/tmp/cmaim_gravity` (`gravity=0.35` = 35 % of the game's own gravity) and scales the
+  game's current value. It never writes an absolute number because the game's default
+  `_gravityForce` has not been read live yet, so the units are unknown.
+- The game's own value is captured the first time a movement object is seen
+  (`gravity_base`) and every later apply scales that captured base, so repeated passes
+  can never compound (`0.35` of `0.35` of …). A zero/negative/NaN read is never written
+  back. Removing the control file stops the applier and drops the captures.
+- **Super jump is not implementable from what is known yet:** `PlayerMovement` has no
+  jump power/velocity field (jump input is boolean, `_isJumpInput` @0xb0 /
+  `_isMoveUpInput` @0xb1). The only jump-power values in memory are
+  `OperatorInfo.JumpPower` (+0x34) and `ActorJumpPad._jumpPower` (+0x38), and neither
+  has a live-verified chain from `PlayerRoot`. `GravityRules` parses and clamps
+  `jump=` but the applier deliberately writes no jump field.
+
 ## Status
 
 | item | state |
@@ -118,6 +142,8 @@ Removing the control file stops the applier and logs that it did.
 | pointer chain (static-anchored), applier, read-back | implemented, unit-tested |
 | host-only flag (`GameRoomData._isPublicGame`) | verified live in a private lobby |
 | control-file rules applied during a match | **NOT LIVE-VERIFIED** with the final applier |
+| low-gravity applier (`/tmp/cmaim_gravity`, `_gravityForce`) | implemented, unit-tested, **NOT LIVE-VERIFIED** |
+| super jump | **blocked**: no reachable jump-power field (see above) |
 | XP effect of the multiplier vs a baseline match | **NOT LIVE-VERIFIED** |
 | create-lobby → start → play → requeue driven without a human | **NOT LIVE-VERIFIED** |
 | no human matchmaking joins while bots still spawn | **NOT LIVE-VERIFIED** |

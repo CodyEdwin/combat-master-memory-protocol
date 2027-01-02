@@ -15,6 +15,7 @@
 mod api;
 mod chams;
 mod cheats;
+mod gravity;
 mod hook;
 mod lobby;
 mod log;
