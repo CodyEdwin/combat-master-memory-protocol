@@ -366,11 +366,13 @@ fn build_candidates(
     // The local player's own team, resolved from the same list: chams publishes
     // one team id per PlayerRoot from the live scoreboard. `0` means unknown /
     // free-for-all, in which case no candidate is filtered out.
-    let local_team = targets.iter().find(|t| t.is_local).map(|t| t.team);
+    let local_team = local_team_of(targets);
     let mut cands = Vec::new();
     let mut map = Vec::new();
     for (ti, t) in targets.iter().enumerate() {
-        if is_teammate(local_team, Some(t.team)) {
+        // A teammate is never a candidate: not aimed at, not snapped to, not
+        // fired at (this is the same gate the ESP draw uses).
+        if !is_enemy(local_team, t) {
             continue;
         }
         if !t.is_local && !policy.allows(wallbang::Visibility::from_flag(t.visible)) {
@@ -548,6 +550,24 @@ pub fn is_teammate(local_team: Option<u8>, candidate_team: Option<u8>) -> bool {
         (Some(l), Some(c)) => l != 0 && c != 0 && l == c,
         _ => false,
     }
+}
+
+/// The local player's own team id from the target list (`None` when no local
+/// player is known). `0` means unknown / free-for-all.
+fn local_team_of(targets: &[PlayerTarget]) -> Option<u8> {
+    targets.iter().find(|t| t.is_local).map(|t| t.team)
+}
+
+/// True when this target is a real enemy: another player that is NOT on the
+/// local player's team.
+///
+/// This is the single gate for everything the cheat surface does with a
+/// player — ESP box, health bar, aim-point marker, radar dot, aimbot
+/// candidates, fire/trigger — so a teammate is never drawn and never engaged.
+/// Free-for-all and unknown team ids (`0`) still count as enemies, so a
+/// missing team map can never blank the ESP or disable the aimbot.
+fn is_enemy(local_team: Option<u8>, t: &PlayerTarget) -> bool {
+    !t.is_local && !is_teammate(local_team, Some(t.team))
 }
 
 /// Parse chams `vis <hex root> <0|1>` lines: 1 when any body renderer is in
@@ -1279,8 +1299,11 @@ fn draw_esp(
 ) {
     let target_root = debug.target.as_ref().map(|d| d.root);
     let next_root = debug.next.as_ref().map(|d| d.root);
+    let local_team = local_team_of(targets);
     for t in targets {
-        if t.is_local || t.hp <= 0 {
+        // No box, no health bar, no markers for our own team: a teammate is
+        // not an enemy, so the ESP does not draw them at all.
+        if !is_enemy(local_team, t) || t.hp <= 0 {
             continue;
         }
         let en = t.feet;
@@ -1377,8 +1400,10 @@ fn draw_radar(overlay: &mut cmoverlay::Overlay, cam: &Camera, targets: &[PlayerT
         // Local player at the centre.
         overlay.draw_rect(cx as i32 - 2, cy as i32 - 2, 5, 5, COL_RADAR_LOCAL, true);
     }
+    let local_team = local_team_of(targets);
     for t in targets {
-        if t.is_local || t.hp <= 0 {
+        // A teammate is not an enemy: no radar dot either.
+        if !is_enemy(local_team, t) || t.hp <= 0 {
             continue;
         }
         let Some(p) = radar::project(
@@ -1833,9 +1858,14 @@ fn main() {
                 false
             };
             xp_prev_in_match = !players.is_empty();
+            // The unattended driver fires when the crosshair is on an ENEMY:
+            // its aim error and `enemy_alive` must ignore teammates exactly
+            // like the ESP and the aimbot, or it would burst-fire at a teammate
+            // and never start a burst at an enemy standing behind one.
+            let local_team = local_team_of(&players);
             let (ex, ey) = players
                 .iter()
-                .filter(|p| !p.is_local && p.hp > 0)
+                .filter(|p| is_enemy(local_team, p) && p.hp > 0)
                 .map(|p| aim::angle_error(&cam, p.aim))
                 .min_by(|a, b| {
                     (a.0 * a.0 + a.1 * a.1)
@@ -1845,7 +1875,7 @@ fn main() {
                 .unwrap_or((f32::NAN, f32::NAN));
             let view = xplobby::WorldView {
                 in_match: !players.is_empty(),
-                enemy_alive: players.iter().any(|p| !p.is_local && p.hp > 0),
+                enemy_alive: players.iter().any(|p| is_enemy(local_team, p) && p.hp > 0),
                 aim_error_deg: (ex, ey),
                 local_alive,
                 report_open,
@@ -2344,10 +2374,63 @@ mod tests {
         assert!(map
             .iter()
             .all(|&i| targets[i].team != 1 || targets[i].is_local));
-        // Free-for-all (everyone team 0) filters nobody.
+        // Free-for-all (everyone team 0) filters nobody: every other player
+        // stays aimable, and the local player is never a candidate.
         let ffa = [mk(1, true, 0), mk(2, false, 0), mk(3, false, 0)];
         let (fc, _) = build_candidates(&ffa, wallbang::TargetPolicy::VisibleOnly);
-        assert_eq!(fc.len(), 3);
+        let fids: Vec<u64> = fc.iter().map(|x| x.id).collect();
+        assert_eq!(fids, vec![2, 3]);
+    }
+
+    /// The ESP draw and the aim/trigger gate must use the same team rule as
+    /// the aimbot candidate list: a teammate gets no box and no engagement,
+    /// while free-for-all / unknown teams keep every other player visible and
+    /// aimable (Cody: "dont draw the red esp box or even let the aimbot engage
+    /// unless the player is not on your team").
+    #[test]
+    fn teammates_are_never_drawn_or_engaged() {
+        let mk = |root: u64, local: bool, team: u8| PlayerTarget {
+            root,
+            is_local: local,
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            hp: 100,
+            team,
+            head: Vec3::new(0.0, 1.54, 0.0),
+            feet: Vec3::new(0.0, 0.0, 0.0),
+            aim: Vec3::new(0.0, 1.0, 0.0),
+            bounds: None,
+            bones: BoneSet::default(),
+            visible: Some(true),
+            ads: 0.0,
+            want_ads: false,
+            want_canted_ads: false,
+            want_fire: false,
+        };
+        // Team match: local on team 1, mate on team 1, enemy on team 2.
+        let team_match = [mk(1, true, 1), mk(2, false, 1), mk(3, false, 2)];
+        let lt = local_team_of(&team_match);
+        assert_eq!(lt, Some(1));
+        // ESP/radar gate: teammate skipped, enemy drawn, local never drawn.
+        assert!(
+            !is_enemy(lt, &team_match[0]),
+            "local player is not an enemy"
+        );
+        assert!(!is_enemy(lt, &team_match[1]), "teammate must not be drawn");
+        assert!(is_enemy(lt, &team_match[2]), "enemy must still be drawn");
+        // Aim/trigger gate: exactly the same answer, so a teammate can never
+        // become a target or receive a synthesized shot.
+        let (c, map) = build_candidates(&team_match, wallbang::TargetPolicy::VisibleOnly);
+        let aimable: Vec<u64> = c.iter().map(|x| x.id).collect();
+        assert_eq!(aimable, vec![3], "only the enemy may be engaged");
+        assert!(map.iter().all(|&i| is_enemy(lt, &team_match[i])));
+        // No local player known: team gate falls back to "everyone else".
+        assert!(is_enemy(None, &team_match[1]));
+        // Free-for-all (all team 0): every other player is drawn and aimable.
+        let ffa = [mk(1, true, 0), mk(2, false, 0), mk(3, false, 0)];
+        let flt = local_team_of(&ffa);
+        assert_eq!(flt, Some(0));
+        assert!(is_enemy(flt, &ffa[1]) && is_enemy(flt, &ffa[2]));
+        assert!(!is_enemy(flt, &ffa[0]));
     }
 
     #[test]
