@@ -110,6 +110,43 @@ yields an empty write list, so it is a no-op that only logs real changes.
 
 Removing the control file stops the applier and logs that it did.
 
+## Unattended loop: `/tmp/cmaim_xp_lobby`
+
+`cmaim` drives the whole loop itself when `/tmp/cmaim_xp_lobby` exists (opt-in,
+removed = the driver stops and releases any held key). The file's **content is a
+lobby script**: whitespace-separated key steps `key[:hold_ms[:wait_ms]]`
+(`hold_ms` default 40, clamped 0..2000; `wait_ms` default 500, clamped
+0..60000). Keys are keysym names (`space`, `return`/`enter`, `escape`/`esc`,
+`tab`, `backspace`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`) or a
+decimal/hex keysym literal (`0xff0d`). `#` comments are skipped, unknown tokens
+are ignored, and an empty file falls back to the default script (tap Space every
+4 s — the pre-script behaviour).
+
+```
+# /tmp/cmaim_xp_lobby
+space:40:1500 down:40:200 down:40:200 return:40:1500
+```
+
+How it runs (`cmaim/src/xplobby.rs`, pure, unit-tested):
+
+- `AutoPlay::step` is a three-phase machine: **Idle** (out of a match) plays the
+  lobby script, **Playing** holds ADS and fires bursts on target (aimbot
+  corrections are silent-aim; the ADS/fire buttons are synthesized as real input
+  so the game's own fire path is what scores), **Report** (players were present
+  and are gone, ≤ 600 frames) waits `report_wait_ms` then taps Space to requeue,
+  backing off `requeue_retry_ms`.
+- `LobbyScript` steps the script (press → hold → release → wait → next →
+  wrap) and schedules the next press from when the hold was *due* to end, so
+  the ~220 Hz loop's frame jitter does not stretch the script. A changed
+  control-file content restarts the script; a still-held key is released when a
+  match starts, the report opens, or the driver is switched off (never a stuck
+  key).
+- The script is re-read on `CONTROL_TTL_MS` (100 ms), not per frame, and only
+  reinstalled when the text actually changed.
+- The pointer chain that applies the host rules (`chams`/`lobby.rs`) is separate
+  from this input driver: the driver creates/starts the lobby, the applier writes
+  the host rules into the live `GameModeSystemCreationData` as soon as it exists.
+
 ## Low gravity (and super jump)
 
 Gravity is **not** a `GameModeSystemCreationData` field — its fields stop at
@@ -145,7 +182,7 @@ Gravity is **not** a `GameModeSystemCreationData` field — its fields stop at
 | low-gravity applier (`/tmp/cmaim_gravity`, `_gravityForce`) | implemented, unit-tested, **NOT LIVE-VERIFIED** |
 | super jump | **blocked**: no reachable jump-power field (see above) |
 | XP effect of the multiplier vs a baseline match | **NOT LIVE-VERIFIED** |
-| create-lobby → start → play → requeue driven without a human | **NOT LIVE-VERIFIED** |
+| create-lobby → start → play → requeue driven without a human | implemented (lobby script + `AutoPlay` phases), unit-tested, **NOT LIVE-VERIFIED** |
 | no human matchmaking joins while bots still spawn | **NOT LIVE-VERIFIED** |
 
 Live verification needs the game running (`bash scripts/cm.sh`), a team or FFA

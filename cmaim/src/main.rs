@@ -1677,6 +1677,9 @@ fn main() {
     let mut xp_prev_in_match = false;
     let mut xp_report_frames: u32 = 0;
     let mut xp_requeue_release = false;
+    // Lobby script read from the control file (refreshed on SCRIPT_TTL_MS).
+    let mut xp_script_src = String::new();
+    let mut xp_script_at: Option<Instant> = None;
     // Wallbang measurement: one probe window per firing burst, plus a
     // monotonic clock for burst durations.
     let mut shot_probe = wallbang::ShotProbe::new();
@@ -1806,6 +1809,20 @@ fn main() {
         // the human would give) and tap the requeue key when the report is up.
         let xp_enabled = exists(XP_LOBBY_PATH);
         if xp_enabled {
+            // The control file doubles as the lobby script: its content is a
+            // whitespace separated list of `key[:hold[:wait]]` steps. Re-read on
+            // a TTL (not per frame) and reinstall only when it changed.
+            let due = xp_script_at
+                .map(|t| t.elapsed().as_millis() as u64 >= CONTROL_TTL_MS)
+                .unwrap_or(true);
+            if due {
+                xp_script_at = Some(Instant::now());
+                let src = fs::read_to_string(XP_LOBBY_PATH).unwrap_or_default();
+                if src != xp_script_src {
+                    xp_script_src = src;
+                    xp_autoplay.set_script(xplobby::parse_script(&xp_script_src));
+                }
+            }
             // The after-action report follows the match: players were present
             // on an earlier frame and are gone now.
             let report_open = if players.is_empty() && xp_prev_in_match {
@@ -1857,6 +1874,20 @@ fn main() {
                 }
             }
             xp_prev_actions = acts;
+            // Lobby script keys: press/release edges from the script state
+            // machine (create the private custom lobby, press Start). These
+            // carry their own timing (hold_ms / wait_ms), so no extra release
+            // scheduling is needed here.
+            if let Some(k) = acts.release {
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.key_event(k, false) };
+                }
+            }
+            if let Some(k) = acts.press {
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.key_event(k, true) };
+                }
+            }
             if acts.tap_requeue {
                 // Tap Space then schedule its release on the next frame: the
                 // custom-match "Play" / report "Continue" buttons both accept
@@ -1866,13 +1897,21 @@ fn main() {
                 }
                 xp_requeue_release = true;
             }
-        } else if xp_prev_actions.hold_ads || xp_prev_actions.hold_fire {
-            if let Some(inp) = input.as_mut() {
-                unsafe {
-                    if xp_prev_actions.hold_ads {
-                        inp.button_event(3, false);
+        } else {
+            if xp_prev_actions.hold_ads || xp_prev_actions.hold_fire {
+                if let Some(inp) = input.as_mut() {
+                    unsafe {
+                        if xp_prev_actions.hold_ads {
+                            inp.button_event(3, false);
+                        }
+                        inp.button_event(1, false);
                     }
-                    inp.button_event(1, false);
+                }
+            }
+            // Turning the driver off must not leave a lobby key held down.
+            if let Some(k) = xp_autoplay.release_lobby_key() {
+                if let Some(inp) = input.as_mut() {
+                    unsafe { inp.key_event(k, false) };
                 }
             }
             xp_prev_actions = xplobby::Actions::default();
