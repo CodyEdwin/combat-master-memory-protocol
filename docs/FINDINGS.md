@@ -164,6 +164,35 @@ Deathmatch match alive players read `30` and dead players `0` (mode-dependent ma
 - `PlayerAI._myTeam` @0x190 (typeof valuetype) read as zero in observations and is **not**
   used as the team source.
 
+#### Teammate filter (chams -> cmaim)
+
+The aimbot never aims at a teammate. Team ids are resolved in-process by chams from
+the live scoreboard and published as `team <hex root> <1|2>` lines INSIDE the existing
+`/tmp/cm_player_bounds.txt` publish (not a file of their own: cmaim reads that file once
+per frame and a second per-frame read was one of the measured lag causes):
+
+- chams resolves the six scoreboard classes at startup (`CombatMaster.View.UI` in
+  `_CombatMaster.View.dll`: `KcScoreboard`, `TdmScoreboard`, `SNDScoreBoard`,
+  `CTFScoreBoard`, `DOScoreBoard`, `DSScoreBoard`), then finds the live board with
+  `Resources.FindObjectsOfTypeAll(type)` — the same call already used to discover the
+  character renderers. The board object is cached and only re-scanned every
+  `TEAM_SCAN_INTERVAL` (300 ticks), because the scan walks every loaded object.
+- A board is accepted only when **both** of its team lists are non-empty and the object's
+  klass matches the scoreboard class, so a disabled/empty board can never publish a bogus
+  team. Every team board puts the two lists at the same offsets, so one pair of reads
+  (`+0x48`, `+0x50`) covers all six.
+- The two lists are relabelled per publish so `1` is always the local player's own team
+  and `2` is the other team, whichever list the game put us in. Players not on either
+  list, or a match with no team board (FFA, menu), publish nothing.
+- `cmaim` parses the `team <hex root> <1|2>` lines out of the existing single
+  `/tmp/cm_player_bounds.txt`-style publish path, and `build_candidates` drops a
+  candidate when `is_teammate(local_team, candidate_team)` — which is true only when
+  **both** sides carry a real team id, so an unknown local team never suppresses every
+  target.
+- `NetPlayerData` also has a **static string** `TeamId` @0x0..0x40 in `bolt.user.dll`
+  (the Bolt property key, not a readable int), so the scoreboard lists remain the only
+  usable team source.
+
 ### View angles / view
 
 `CameraController` (via `PlayerRoot._cameraController`), valid for the local player:

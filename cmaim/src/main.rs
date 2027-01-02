@@ -363,9 +363,16 @@ fn build_candidates(
     targets: &[PlayerTarget],
     policy: wallbang::TargetPolicy,
 ) -> (Vec<aim::AimCandidate>, Vec<usize>) {
+    // The local player's own team, resolved from the same list: chams publishes
+    // one team id per PlayerRoot from the live scoreboard. `0` means unknown /
+    // free-for-all, in which case no candidate is filtered out.
+    let local_team = targets.iter().find(|t| t.is_local).map(|t| t.team);
     let mut cands = Vec::new();
     let mut map = Vec::new();
     for (ti, t) in targets.iter().enumerate() {
+        if is_teammate(local_team, Some(t.team)) {
+            continue;
+        }
         if !t.is_local && !policy.allows(wallbang::Visibility::from_flag(t.visible)) {
             continue;
         }
@@ -507,6 +514,42 @@ impl BoneSet {
 type PlayerBones = std::collections::HashMap<u64, BoneSet>;
 type PlayerVisibility = std::collections::HashMap<u64, bool>;
 
+/// Team id a player belongs to, as published by chams from the live scoreboard
+/// (`team <hex root> <id>`). `0` = unknown / free-for-all (no team list).
+pub type PlayerTeams = std::collections::HashMap<u64, u8>;
+
+/// Parse chams `team <hex root> <id>` lines.
+fn parse_player_teams(text: &str) -> PlayerTeams {
+    let mut out: PlayerTeams = std::collections::HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 || parts[0] != "team" {
+            continue;
+        }
+        let Ok(root) = u64::from_str_radix(parts[1], 16) else {
+            continue;
+        };
+        let Ok(team) = parts[2].parse::<u8>() else {
+            continue;
+        };
+        out.insert(root, team);
+    }
+    out
+}
+
+/// True when a candidate on `candidate_team` must be skipped by the aimbot
+/// because it is on the local player's own team.
+///
+/// Free-for-all matches have no teams (`0`), and an unknown local team
+/// (`None` or `0`) must not suppress every target, so filtering only happens
+/// when BOTH sides carry a real team id.
+pub fn is_teammate(local_team: Option<u8>, candidate_team: Option<u8>) -> bool {
+    match (local_team, candidate_team) {
+        (Some(l), Some(c)) => l != 0 && c != 0 && l == c,
+        _ => false,
+    }
+}
+
 /// Parse chams `vis <hex root> <0|1>` lines: 1 when any body renderer is in
 /// line of sight from the local camera, 0 when the body is fully occluded.
 fn parse_player_visibility(text: &str) -> PlayerVisibility {
@@ -572,6 +615,7 @@ struct PlayerEnvelope {
     bounds: Option<PlayerPositionsBounds>,
     bones: Option<PlayerBones>,
     vis: Option<PlayerVisibility>,
+    teams: Option<PlayerTeams>,
 }
 
 /// Read and parse `/tmp/cm_player_bounds.txt` once, returning every section.
@@ -597,6 +641,7 @@ fn read_player_envelope() -> PlayerEnvelope {
         bounds: Some(parse_player_bounds(&text)),
         bones: Some(parse_player_bones(&text)),
         vis: Some(parse_player_visibility(&text)),
+        teams: Some(parse_player_teams(&text)),
     }
 }
 
@@ -638,6 +683,21 @@ fn apply_player_bounds(players: &mut [PlayerTarget], bounds: Option<&PlayerPosit
     };
     for p in players.iter_mut() {
         p.bounds = map.get(&p.root).copied();
+    }
+}
+
+/// Copy the per-player team ids published by chams onto the targets. Players
+/// missing from the map keep the "unknown" team `0`; when no map was published
+/// every player is reset to `0`, so a stale team can never suppress a target.
+fn apply_player_teams(players: &mut [PlayerTarget], teams: Option<&PlayerTeams>) {
+    let Some(map) = teams else {
+        for p in players.iter_mut() {
+            p.team = 0;
+        }
+        return;
+    };
+    for p in players.iter_mut() {
+        p.team = map.get(&p.root).copied().unwrap_or(0);
     }
 }
 
@@ -1009,6 +1069,7 @@ fn read_players(mem: &dyn Memory, pr: Option<&cmread::il2cpp::ClassInfo>) -> Vec
             is_local,
             pos: Vec3::new(pos[0], pos[1], pos[2]),
             hp,
+            team: 0,
             head: Vec3::new(pos[0], pos[1], pos[2]),
             feet: Vec3::new(pos[0], feet_y, pos[2]),
             aim: Vec3::new(pos[0], feet_y + CHEST_HEIGHT, pos[2]),
@@ -1031,6 +1092,8 @@ struct PlayerTarget {
     is_local: bool,
     pos: Vec3,
     hp: i32,
+    /// Team id from the scoreboard map published by chams (`0` = unknown/FFA).
+    team: u8,
     /// Head point: ESP box top / head marker (feet + EYE_HEIGHT).
     head: Vec3,
     feet: Vec3,
@@ -1640,6 +1703,7 @@ fn main() {
         apply_player_bounds(&mut players, envelope.bounds.as_ref());
         apply_player_bones(&mut players, envelope.bones.as_ref());
         apply_player_visibility(&mut players, envelope.vis.as_ref());
+        apply_player_teams(&mut players, envelope.teams.as_ref());
         if players.is_empty() {
             // While idle (menu/results) PlayerRoot.static_fields is legitimately
             // null, so only re-read the cached class here. A full class scan is
@@ -2181,6 +2245,73 @@ mod tests {
     }
 
     #[test]
+    fn parses_team_lines_and_filters_teammates_only() {
+        let text = concat!(
+            "team 7f8da57312a0 1\n",
+            "team 7f8d8f002d20 2\n",
+            "team 7f8d8f002d30 0\n",
+            "team zz 1\n",
+            "team 7f8d8f002d40 x\n",
+            "player 7f8da57312a0 0 0 0 1 1\n"
+        );
+        let map = parse_player_teams(text);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&0x7f8da57312a0), Some(&1));
+        assert_eq!(map.get(&0x7f8d8f002d20), Some(&2));
+        assert_eq!(map.get(&0x7f8d8f002d30), Some(&0));
+        // Only a real team match suppresses a target: FFA (`0`) and unknown
+        // (`None`) must never hide everybody.
+        assert!(is_teammate(Some(1), Some(1)));
+        assert!(!is_teammate(Some(1), Some(2)));
+        assert!(!is_teammate(Some(1), Some(0)));
+        assert!(!is_teammate(Some(0), Some(0)));
+        assert!(!is_teammate(None, Some(1)));
+        assert!(!is_teammate(Some(1), None));
+        assert!(!is_teammate(None, None));
+    }
+
+    #[test]
+    fn build_candidates_skips_same_team_players() {
+        let mk = |root: u64, local: bool, team: u8| PlayerTarget {
+            root,
+            is_local: local,
+            pos: Vec3::new(0.0, 0.0, 0.0),
+            hp: 100,
+            team,
+            head: Vec3::new(0.0, 1.54, 0.0),
+            feet: Vec3::new(0.0, 0.0, 0.0),
+            aim: Vec3::new(0.0, 1.0, 0.0),
+            bounds: None,
+            bones: BoneSet::default(),
+            visible: Some(true),
+            ads: 0.0,
+            want_ads: false,
+            want_canted_ads: false,
+            want_fire: false,
+        };
+        // Local player on team 1: the team-1 mate is dropped, team 2 and the
+        // unknown-team player are both still aimable.
+        let targets = [
+            mk(1, true, 1),
+            mk(2, false, 1),
+            mk(3, false, 2),
+            mk(4, false, 0),
+        ];
+        let (c, map) = build_candidates(&targets, wallbang::TargetPolicy::VisibleOnly);
+        let ids: Vec<u64> = c.iter().map(|x| x.id).collect();
+        assert!(ids.contains(&3), "enemy must stay aimable: {ids:?}");
+        assert!(ids.contains(&4), "unknown team must stay aimable: {ids:?}");
+        assert!(!ids.contains(&2), "teammate must be filtered out: {ids:?}");
+        assert!(map
+            .iter()
+            .all(|&i| targets[i].team != 1 || targets[i].is_local));
+        // Free-for-all (everyone team 0) filters nobody.
+        let ffa = [mk(1, true, 0), mk(2, false, 0), mk(3, false, 0)];
+        let (fc, _) = build_candidates(&ffa, wallbang::TargetPolicy::VisibleOnly);
+        assert_eq!(fc.len(), 3);
+    }
+
+    #[test]
     fn parses_visibility_lines_and_skips_bad_ones() {
         let text = concat!(
             "vis 7f8da57312a0 1\n",
@@ -2202,6 +2333,7 @@ mod tests {
             is_local: false,
             pos: Vec3::new(0.0, 0.0, 0.0),
             hp,
+            team: 0,
             head: Vec3::new(0.0, 1.54, 0.0),
             feet: Vec3::new(0.0, 0.0, 0.0),
             aim: Vec3::new(0.0, 1.0, 0.0),
@@ -2251,6 +2383,7 @@ mod tests {
                 is_local: false,
                 pos: Vec3::new(0.0, 0.0, 0.0),
                 hp: 100,
+                team: 0,
                 head: Vec3::new(0.0, 1.54, 0.0),
                 feet: Vec3::new(0.0, 0.0, 0.0),
                 aim: Vec3::new(0.0, 1.0, 0.0),
@@ -2267,6 +2400,7 @@ mod tests {
                 is_local: false,
                 pos: Vec3::new(0.0, 0.0, 0.0),
                 hp: 100,
+                team: 0,
                 head: Vec3::new(0.0, 1.54, 0.0),
                 feet: Vec3::new(0.0, 0.0, 0.0),
                 aim: Vec3::new(0.0, 1.0, 0.0),
@@ -2283,6 +2417,7 @@ mod tests {
                 is_local: false,
                 pos: Vec3::new(0.0, 0.0, 0.0),
                 hp: 100,
+                team: 0,
                 head: Vec3::new(0.0, 1.54, 0.0),
                 feet: Vec3::new(0.0, 0.0, 0.0),
                 aim: Vec3::new(0.0, 1.0, 0.0),

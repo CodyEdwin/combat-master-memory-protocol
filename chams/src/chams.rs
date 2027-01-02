@@ -43,6 +43,20 @@ const OFF_CAMERA_FOV: usize = 0x248;
 type CameraPose = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], f32);
 const OFF_PLAYER_HEALTH: usize = 0xb8;
 const OFF_PLAYER_POSITION: usize = 0x110;
+/// PlayerRoot._cachedPlayerData (Photon.Bolt.NetPlayerData*), the identity the
+/// scoreboard team lists contain (docs/FINDINGS.md § Team).
+const OFF_PLAYER_CACHED_PLAYER_DATA: usize = 0x150;
+/// Scoreboard team lists: `_bluePlayers`/`_playerTeamPlayers` @0x48 and
+/// `_redPlayers`/`_enemyTeamPlayers` @0x50 for every board class.
+const OFF_SCOREBOARD_TEAM_A: usize = 0x48;
+const OFF_SCOREBOARD_TEAM_B: usize = 0x50;
+/// Team id published for a player on list A / list B (`0` = unknown).
+const TEAM_A: u8 = 1;
+const TEAM_B: u8 = 2;
+/// How often (in ticks) the live scoreboard may be re-discovered with
+/// `Resources.FindObjectsOfTypeAll`. The cached object is re-read every publish;
+/// only the scan itself is throttled, because it walks every loaded object.
+const TEAM_SCAN_INTERVAL: u64 = 300;
 /// PlayerHealth._lastKnowHealth (i32, 0 while dead/respawning).
 const OFF_HEALTH_LAST_KNOWN: usize = 0xd0;
 /// UnityEngine.Object::m_CachedPtr (0 means the native object is destroyed).
@@ -339,6 +353,23 @@ pub struct Chams {
     /// live award multiplier (`_scoreMultiplier` at +0x18) the XP page edits.
     /// Null when unresolved.
     score_system_cls: *mut c_void,
+    /// Resolved scoreboard classes used to map `PlayerRoot._cachedPlayerData`
+    /// to a team id. Every team board stores the two `List<NetPlayerData>`
+    /// at the same offsets (`_bluePlayers`/`_redPlayers` or
+    /// `_playerTeamPlayers`/`_enemyTeamPlayers`, both +0x48 / +0x50), so one
+    /// read pair gives two disjoint sets. Empty when the lookup failed, in
+    /// which case no `team` line is published.
+    scoreboard_classes: Vec<*mut c_void>,
+    /// The live scoreboard object found by `Resources.FindObjectsOfTypeAll`,
+    /// cached so the scan does not repeat every publish. Cleared when the
+    /// object dies (match end / requeue).
+    team_scoreboard: *mut c_void,
+    /// Tick of the last scoreboard discovery scan (throttles the scan itself).
+    team_scan_tick: u64,
+    /// `Il2CppType*` `System.Type` per scoreboard class, rooted so the managed
+    /// Type object stays alive across `FindObjectsOfTypeAll` calls.
+    team_type_cache: HashMap<usize, (*mut c_void, *mut c_void)>,
+    team_type_handles: Vec<*mut c_void>,
     /// Last `(instance, value)` written to the live score system, so the
     /// applier only logs when it actually changes something.
     last_xp_mult: Option<(usize, f32)>,
@@ -405,6 +436,7 @@ impl Chams {
         let core = "UnityEngine.CoreModule.dll";
         let battle = "_CombatMaster.Battle.dll";
         let client = "_CombatMaster.Client.dll";
+        let view = "_CombatMaster.View.dll";
 
         let player_root = api.find_class(
             images,
@@ -577,6 +609,36 @@ impl Chams {
             "CombatMaster.Battle.GameSession",
             "DistributePlayerScoreSystem",
         );
+        // Scoreboards: the only verified live source of team membership.
+        // `_bluePlayers`/`_redPlayers` (Kc/Tdm/SND/CTF boards) and
+        // `_playerTeamPlayers`/`_enemyTeamPlayers` (DO/DS boards) are both
+        // @0x48 and @0x50, so one read gives two disjoint sets — see
+        // docs/FINDINGS.md § Team. Resolved optionally so a build without them
+        // just publishes no team ids.
+        let scoreboard_classes: Vec<*mut c_void> = [
+            "KcScoreboard",
+            "TdmScoreboard",
+            "SNDScoreBoard",
+            "CTFScoreBoard",
+            "DOScoreBoard",
+            "DSScoreBoard",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            let k = api.find_class(images, view, "CombatMaster.View.UI", name);
+            if k.is_null() {
+                None
+            } else {
+                Some(k)
+            }
+        })
+        .collect();
+        if scoreboard_classes.is_empty() {
+            crate::log::log_once(
+                "no-scoreboard-classes",
+                "scoreboard class lookup failed; per-player team ids unavailable (teammate filter disabled)",
+            );
+        }
         if creation_data_cls.is_null() || mode_system_cls.is_null() {
             crate::log::log_once(
                 "lobby-no-class",
@@ -667,6 +729,11 @@ impl Chams {
             creation_data_cls,
             mode_system_cls,
             score_system_cls,
+            scoreboard_classes,
+            team_scoreboard: std::ptr::null_mut(),
+            team_scan_tick: 0,
+            team_type_cache: HashMap::new(),
+            team_type_handles: Vec::new(),
             last_xp_mult: None,
             last_lobby_rules: None,
             last_lobby_tick: 0,
@@ -1808,6 +1875,195 @@ impl Chams {
         if self.ticks % 10 == 0 {
             self.publish_player_bounds();
         }
+        // Team ids are folded into the bounds publish below (one file read per
+        // frame for cmaim), so there is no separate team publish here.
+    }
+
+    /// Render the `team <hex root> <1|2>` lines for one publish.
+    ///
+    /// `team_of` maps a `NetPlayerData*` (as `usize`) to the scoreboard list it
+    /// was found in (`TEAM_A`/`TEAM_B`), and `players` are the live
+    /// `(PlayerRoot, PlayerRoot._cachedPlayerData)` pairs. Ids are re-anchored
+    /// on the LOCAL player so the external helper can compare directly whichever
+    /// list the game happened to put us in; a player whose team is unknown, or
+    /// an unknown local team, publishes nothing (the filter then skips nobody).
+    fn team_lines(
+        team_of: &HashMap<usize, u8>,
+        local_cached: usize,
+        players: &[(usize, usize)],
+    ) -> String {
+        let local_team = team_of.get(&local_cached).copied().unwrap_or(0);
+        if local_team == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        for &(root, cached) in players {
+            let Some(&t) = team_of.get(&cached) else {
+                continue;
+            };
+            let id = if t == local_team { TEAM_A } else { TEAM_B };
+            out.push_str(&format!("team {root:x} {id}\n"));
+        }
+        out
+    }
+
+    /// Publish each live player's team id, read from the ACTIVE SCOREBOARD.
+    ///
+    /// The team source is the scoreboard's per-team `List<NetPlayerData>` (see
+    /// docs/FINDINGS.md § Team); `PlayerRoot._cachedPlayerData` identifies which
+    /// list a player is in. PlayerAI._myTeam is NOT usable (reads 0 live).
+    ///
+    /// The scoreboards are UI objects, not reachable from a static, so they are
+    /// discovered with `Resources.FindObjectsOfTypeAll(type)` — the same call
+    /// that already finds the character renderers. Only a board whose two team
+    /// lists are both populated and plausible is accepted, so a disabled/empty
+    /// board can never publish a bogus team.
+    ///
+    /// Returns `team <hex root> <1|2>` lines (`1` = the local player's team,
+    /// `2` = the other team) for the caller to append to the
+    /// `/tmp/cm_player_bounds.txt` publish — one file per frame, never a second
+    /// per-frame read. Players not on either list are omitted, and an FFA/menu
+    /// match yields an empty string, so the aimbot filters nobody.
+    unsafe fn publish_player_teams(&mut self) -> String {
+        let players = self.read_players();
+        let local = self.local_player();
+        let body = if players.is_empty() {
+            String::new()
+        } else {
+            let mut team_of: HashMap<usize, u8> = HashMap::new();
+            // Discover the live scoreboard only when the cached one is gone,
+            // and at most once every TEAM_SCAN_INTERVAL ticks: a
+            // FindObjectsOfTypeAll scan is not something to run every publish.
+            if self.team_scoreboard.is_null()
+                || !is_alive(self.team_scoreboard)
+                || self.ticks.saturating_sub(self.team_scan_tick) >= TEAM_SCAN_INTERVAL
+            {
+                self.team_scoreboard = self.find_live_scoreboard();
+                self.team_scan_tick = self.ticks;
+            }
+            if !self.team_scoreboard.is_null() {
+                let sb = self.team_scoreboard;
+                let a = *((sb as *const u8).add(OFF_SCOREBOARD_TEAM_A) as *const *mut c_void);
+                let b = *((sb as *const u8).add(OFF_SCOREBOARD_TEAM_B) as *const *mut c_void);
+                for (list, id) in [(a, TEAM_A), (b, TEAM_B)] {
+                    if list.is_null() {
+                        continue;
+                    }
+                    for p in self.read_collection(list) {
+                        team_of.insert(p as usize, id);
+                    }
+                }
+            }
+            if team_of.is_empty() {
+                String::new()
+            } else {
+                // `(PlayerRoot, _cachedPlayerData)` for every live player, so
+                // the pure helper below never touches memory.
+                let pairs: Vec<(usize, usize)> = players
+                    .iter()
+                    .map(|&p| {
+                        let cached = self.player_cached_data(p).map(|d| d as usize).unwrap_or(0);
+                        (p as usize, cached)
+                    })
+                    .collect();
+                let local_cached = self
+                    .player_cached_data(local)
+                    .map(|d| d as usize)
+                    .unwrap_or(0);
+                Self::team_lines(&team_of, local_cached, &pairs)
+            }
+        };
+        body
+    }
+
+    /// Find the live scoreboard: `Resources.FindObjectsOfTypeAll(type)` per
+    /// resolved scoreboard class, taking the first object whose two team lists
+    /// are both non-empty (that is the board a running team match bound to).
+    /// Returns null during FFA/menu so no team ids are published.
+    unsafe fn find_live_scoreboard(&mut self) -> *mut c_void {
+        let classes = self.scoreboard_classes.clone();
+        for cls in classes {
+            let Some(type_obj) = self.class_type_object(cls) else {
+                continue;
+            };
+            let mut params = [type_obj];
+            let (arr, exc) =
+                self.api
+                    .invoke(self.resources_find_all, std::ptr::null_mut(), &mut params);
+            if !exc.is_null() || arr.is_null() {
+                continue;
+            }
+            let len = *((arr as *const u8).add(OFF_ARRAY_LEN) as *const i32);
+            if !(1..=4096).contains(&len) {
+                continue;
+            }
+            let handle = (self.api.gchandle_new)(arr, 0);
+            if handle.is_null() {
+                continue;
+            }
+            let mut found: *mut c_void = std::ptr::null_mut();
+            for i in 0..len as usize {
+                let sb = *((arr as *const u8).add(OFF_ARRAY_DATA + i * 8) as *const *mut c_void);
+                if sb.is_null() || !is_alive(sb) {
+                    continue;
+                }
+                // Trust the klass pointer: an unrelated object in the array
+                // must not be read at scoreboard offsets.
+                if *(sb as *const *mut c_void) != cls {
+                    continue;
+                }
+                let a = *((sb as *const u8).add(OFF_SCOREBOARD_TEAM_A) as *const *mut c_void);
+                let b = *((sb as *const u8).add(OFF_SCOREBOARD_TEAM_B) as *const *mut c_void);
+                if a.is_null() || b.is_null() {
+                    continue;
+                }
+                let sa = self.read_collection(a);
+                let sb_list = self.read_collection(b);
+                if sa.is_empty() || sb_list.is_empty() {
+                    continue;
+                }
+                found = sb;
+                break;
+            }
+            (self.api.gchandle_free)(handle);
+            if !found.is_null() {
+                return found;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    /// `PlayerRoot._cachedPlayerData` — the identity the scoreboard team lists
+    /// hold. Null when the player has not been assigned state yet.
+    unsafe fn player_cached_data(&self, p: *mut c_void) -> Option<*mut c_void> {
+        if p.is_null() {
+            return None;
+        }
+        let d = *((p as *const u8).add(OFF_PLAYER_CACHED_PLAYER_DATA) as *const *mut c_void);
+        if d.is_null() || !is_alive(d) {
+            None
+        } else {
+            Some(d)
+        }
+    }
+
+    /// `Il2CppType*` Type object for a resolved class, cached per class pointer
+    /// so the managed `System.Type` is created once instead of every publish.
+    unsafe fn class_type_object(&mut self, klass: *mut c_void) -> Option<*mut c_void> {
+        if let Some((_, t)) = self.team_type_cache.get(&(klass as usize)) {
+            return Some(*t);
+        }
+        let t = (self.api.type_get_object)((self.api.class_get_type)(klass));
+        if t.is_null() {
+            return None;
+        }
+        let h = (self.api.gchandle_new)(t, 0);
+        if h.is_null() {
+            return None;
+        }
+        self.team_type_handles.push(h);
+        self.team_type_cache.insert(klass as usize, (h, t));
+        Some(t)
     }
 
     /// Publish each player's actual rendered body vertical bounds (world Y
@@ -2102,6 +2358,12 @@ impl Chams {
         }
         let tmp = "/tmp/cm_player_bounds.tmp";
         let dst = "/tmp/cm_player_bounds.txt";
+        // Team ids ride in the SAME file: `/tmp/cm_player_bounds.txt` is read
+        // once per frame by cmaim, and a second per-frame file read was one of
+        // the causes of the measured aimbot lag (t8 / finding f1).
+        // Called from `publish_players_state`, already throttled to the slow
+        // bounds cadence (every 10th tick), so no extra condition is needed.
+        body.push_str(&self.publish_player_teams());
         if std::fs::write(tmp, body).is_ok() {
             let _ = std::fs::rename(tmp, dst);
         }
@@ -2553,6 +2815,49 @@ mod tests {
         assert_eq!(m.named, 0);
         assert!(!m.is_humanoid());
         assert_eq!((m.head, m.neck, m.chest, m.hips), (None, None, None, None));
+    }
+
+    #[test]
+    fn team_lines_anchors_ids_on_the_local_player() {
+        // Scoreboard put local (cached 0xAA) and mate 0xBB in list A, enemy
+        // 0xCC in list B. Published ids must be relative to us: 1 = our team.
+        let mut team_of: HashMap<usize, u8> = HashMap::new();
+        team_of.insert(0xAA, TEAM_A);
+        team_of.insert(0xBB, TEAM_A);
+        team_of.insert(0xCC, TEAM_B);
+        let players = [(0x10, 0xAA), (0x20, 0xBB), (0x30, 0xCC)];
+        let out = Chams::team_lines(&team_of, 0xAA, &players);
+        assert_eq!(out, "team 10 1\nteam 20 1\nteam 30 2\n");
+    }
+
+    #[test]
+    fn team_lines_relabels_when_the_local_player_is_on_list_b() {
+        // Same lists, but the local player is in list B: ids must still read
+        // 1 = ours, so list B members become 1 and list A members become 2.
+        let mut team_of: HashMap<usize, u8> = HashMap::new();
+        team_of.insert(0xAA, TEAM_B);
+        team_of.insert(0xBB, TEAM_A);
+        let players = [(0x10, 0xAA), (0x20, 0xBB)];
+        let out = Chams::team_lines(&team_of, 0xAA, &players);
+        assert_eq!(out, "team 10 1\nteam 20 2\n");
+    }
+
+    #[test]
+    fn team_lines_publishes_nothing_without_an_anchored_local_team() {
+        // Unknown local team (missing from the board, or FFA/empty map) must
+        // publish nothing, so the aimbot filters nobody instead of everybody.
+        let mut team_of: HashMap<usize, u8> = HashMap::new();
+        team_of.insert(0xBB, TEAM_A);
+        let players = [(0x10, 0xAA), (0x20, 0xBB)];
+        assert_eq!(Chams::team_lines(&team_of, 0xAA, &players), "");
+        assert_eq!(Chams::team_lines(&HashMap::new(), 0xAA, &players), "");
+        // A player whose cached data is unknown is simply omitted.
+        let mut t2: HashMap<usize, u8> = HashMap::new();
+        t2.insert(0xAA, TEAM_A);
+        assert_eq!(
+            Chams::team_lines(&t2, 0xAA, &[(0x10, 0xAA), (0x20, 0)]),
+            "team 10 1\n"
+        );
     }
 
     #[test]
