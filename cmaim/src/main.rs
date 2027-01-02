@@ -392,12 +392,7 @@ fn read_target_policy() -> wallbang::TargetPolicy {
 }
 
 /// Fill preview info (best/next candidate) when the aimbot is not running.
-fn fill_aim_preview(
-    cam: &Camera,
-    targets: &[PlayerTarget],
-    debug: &mut AimDebug,
-    ctl: &Controls,
-) {
+fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug, ctl: &Controls) {
     let fov = ctl.fov;
     let (candidates, map) = build_candidates(targets, ctl.policy);
     let ranked = aim::rank_targets(cam, &candidates, fov);
@@ -792,6 +787,41 @@ fn read_camera_state_file() -> Option<(Vec3, f32, f32, f32)> {
     }
     let text = fs::read_to_string(path).ok()?;
     parse_camera_state(&text)
+}
+
+/// Token identifying one published camera observation: the mtime of
+/// `/tmp/cm_camera_state.txt`, or `None` when that file is missing or stale
+/// (>1 s), in which case `camera()` fell back to live memory and the pose is
+/// fresh on every frame.
+fn camera_state_token() -> Option<std::time::SystemTime> {
+    let meta = fs::metadata("/tmp/cm_camera_state.txt").ok()?;
+    let m = meta.modified().ok()?;
+    if m.elapsed().ok()?.as_secs_f32() > 1.0 {
+        return None;
+    }
+    Some(m)
+}
+
+/// True when the aim loop should apply a correction this frame.
+///
+/// The hot loop runs ~220 Hz but the camera pose it aims against is published
+/// by the in-game helper at the game's own frame rate (~46 Hz). Applying the
+/// per-call `smooth` fraction on every loop iteration meant ~4.7 compounding
+/// corrections per observation, computed from the SAME stale yaw — the aim
+/// overshot the head and had to come back, which read as "by the time it aims
+/// at the player they have moved". Corrections are now gated on a new
+/// observation, restoring one correction per camera frame while the loop
+/// keeps its full rate for ESP/overlay.
+fn camera_sample_is_fresh(
+    prev: Option<std::time::SystemTime>,
+    now: Option<std::time::SystemTime>,
+) -> bool {
+    match now {
+        // Memory fallback (no file / file stale): the pose is re-read from
+        // live game memory every frame, so it is always fresh.
+        None => true,
+        Some(t) => prev != Some(t),
+    }
 }
 
 fn read_toggle(path: &str) -> bool {
@@ -1326,6 +1356,7 @@ fn aim_step(
     trigger_held: bool,
     fire_held: bool,
     silent: bool,
+    apply_motion: bool,
     ctl: &Controls,
     debug: &mut AimDebug,
 ) -> Option<(u64, i32, i32)> {
@@ -1381,6 +1412,12 @@ fn aim_step(
         return Some((targets[ti].root, 0, 0));
     }
     clear_silent_target();
+    // The camera pose is only as fresh as the game's frame, so a relative
+    // mouse correction may only be sent once per observation. Repeating it
+    // against the same stale yaw compounds `smooth` into an overshoot.
+    if !apply_motion {
+        return Some((targets[ti].root, 0, 0));
+    }
     let (dx, dy) = aim::mouse_delta(cam, targets[ti].aim, smooth, sens);
     debug.mouse_delta = (dx, dy);
     if dx != 0 || dy != 0 {
@@ -1568,6 +1605,9 @@ fn main() {
     let mut xpoll = x11::Poll::default();
     let mut xpoll_at: Option<Instant> = None;
     let mut aim_lock: Option<u64> = None;
+    // Mtime of the last camera observation the aim was applied to (see
+    // camera_sample_is_fresh); gates corrections to one per camera frame.
+    let mut cam_token: Option<std::time::SystemTime> = None;
     // XP Lobby unattended play (opt-in via /tmp/cmaim_xp_lobby).
     let mut xp_autoplay = xplobby::AutoPlay::new(xplobby::Config::default());
     let mut xp_prev_actions = xplobby::Actions::default();
@@ -1785,7 +1825,18 @@ fn main() {
             ..Default::default()
         };
         let mut aim_dbg: Option<(u64, i32, i32)> = None;
+        // The camera pose refreshes at the game's own rate (~46 Hz) while this
+        // loop runs at ~220 Hz. Applying `smooth` per loop iteration meant
+        // several compounding corrections per camera observation, all computed
+        // from the same stale yaw — the aim overshot the head and had to come
+        // back. Gate mouse corrections on a genuinely new observation; the
+        // overlay still runs at the full loop rate.
+        let cam_token_now = camera_state_token();
+        let cam_fresh = camera_sample_is_fresh(cam_token, cam_token_now);
         if aim_enabled && (input.is_some() || silent) {
+            if cam_fresh {
+                cam_token = cam_token_now;
+            }
             aim_dbg = aim_step(
                 &cam,
                 &players,
@@ -1794,6 +1845,7 @@ fn main() {
                 trigger_held,
                 fire_held,
                 silent,
+                cam_fresh,
                 &controls,
                 &mut aim_debug,
             );
@@ -2044,7 +2096,10 @@ mod tests {
     fn pacing_yields_only_the_remaining_budget() {
         let period = Duration::from_millis(4);
         // Work that finished in 1 ms yields the remaining 3 ms.
-        assert_eq!(pace_delay(Duration::from_millis(1), period), Some(period - Duration::from_millis(1)));
+        assert_eq!(
+            pace_delay(Duration::from_millis(1), period),
+            Some(period - Duration::from_millis(1))
+        );
         // A frame that already spent its budget yields nothing (never negative).
         assert_eq!(pace_delay(Duration::from_millis(4), period), None);
         assert_eq!(pace_delay(Duration::from_millis(25), period), None);
@@ -2373,7 +2428,30 @@ mod tests {
         // Work overran the period: run the next frame immediately.
         assert_eq!(pace_delay(Duration::from_millis(9), period), None);
         // A zero remainder must not become a zero-length sleep.
-        assert_eq!(pace_delay(Duration::from_millis(3), Duration::from_millis(3)), None);
+        assert_eq!(
+            pace_delay(Duration::from_millis(3), Duration::from_millis(3)),
+            None
+        );
+    }
+
+    #[test]
+    fn camera_sample_freshness_gates_aim_corrections() {
+        use std::time::{Duration, SystemTime};
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t1 = t0 + Duration::from_millis(21);
+        // No published pose (stale file or memory fallback): every frame is
+        // fresh because the pose is re-read from live memory each time.
+        assert!(camera_sample_is_fresh(Some(t0), None));
+        assert!(camera_sample_is_fresh(None, None));
+        // First observation always counts.
+        assert!(camera_sample_is_fresh(None, Some(t0)));
+        // A new mtime means a new camera frame: apply one correction.
+        assert!(camera_sample_is_fresh(Some(t0), Some(t1)));
+        // Same mtime means the pose has NOT changed: the loop may iterate
+        // (220 Hz) several times per published camera frame (46 Hz), and
+        // repeating a relative correction against the same stale yaw is what
+        // made the aim overshoot the head.
+        assert!(!camera_sample_is_fresh(Some(t0), Some(t0)));
     }
 
     #[test]
