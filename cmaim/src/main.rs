@@ -158,6 +158,182 @@ struct AimDebug {
     fov: f32,
 }
 
+/// Coarse per-frame phase profiler.
+///
+/// Cody reported the aimbot/GUI "can't keep up" — this measures where the
+/// per-frame milliseconds actually go instead of guessing, and dumps a
+/// rolling p50/p90/max per phase to `/tmp/cmaim_perf.txt` every
+/// `PERF_REPORT_FRAMES` frames.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    Setup,
+    Input,
+    Aim,
+    Draw,
+    Tail,
+}
+
+const PHASES: usize = 5;
+
+const PERF_REPORT_FRAMES: u32 = 120;
+
+/// Target period of the hot loop. The old loop slept a fixed 16 ms at the end
+/// of every iteration, hard-capping aim corrections at ~54 Hz no matter how
+/// fast the work actually was (measured ~2 ms/frame). Pacing to a 4 ms
+/// deadline (~250 Hz) lets the aim run as fast as the work allows while still
+/// yielding the CPU; a frame that overshoots the deadline simply runs at its
+/// natural rate.
+const LOOP_PERIOD_MS: u64 = 4;
+
+/// How long the `/tmp` control files are cached before being re-read.
+///
+/// They change only when the in-game menu writes them or a human edits them,
+/// but the hot loop re-read ~10 of them every frame (1-2 syscalls each). At
+/// 250 Hz that is thousands of syscalls a second of pure waste, so they are
+/// refreshed on this interval instead.
+const CONTROL_TTL_MS: u64 = 100;
+
+/// Cached snapshot of the `/tmp/cmaim_*` control files, refreshed on
+/// `CONTROL_TTL_MS`. Read inside the hot loop without touching the filesystem.
+struct Controls {
+    refreshed: Option<Instant>,
+    ads_min: f32,
+    fov: f32,
+    smooth: f32,
+    sens: f32,
+    silent: bool,
+    aim_area: AimArea,
+    policy: wallbang::TargetPolicy,
+    aim_off: bool,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            refreshed: None,
+            ads_min: 0.1,
+            fov: 25.0,
+            smooth: 0.25,
+            sens: 5.7,
+            silent: true,
+            aim_area: AimArea::Chest,
+            policy: wallbang::TargetPolicy::VisibleOnly,
+            aim_off: false,
+        }
+    }
+}
+
+impl Controls {
+    /// Re-read the control files if the cache is due; otherwise keep the
+    /// previous values. Returns true when the snapshot was refreshed.
+    fn refresh(&mut self, now: Instant) -> bool {
+        let due = match self.refreshed {
+            None => true,
+            Some(t) => now.duration_since(t).as_millis() as u64 >= CONTROL_TTL_MS,
+        };
+        if !due {
+            return false;
+        }
+        self.refreshed = Some(now);
+        self.ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
+        self.fov = read_f32("/tmp/cmaim_fov", 25.0);
+        self.smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
+        self.sens = read_f32("/tmp/cmaim_sens", 5.7).max(0.05);
+        self.silent = read_silent_flag(SILENT_FLAG_PATH);
+        self.aim_area = read_aim_area();
+        self.policy = read_target_policy();
+        self.aim_off = exists("/tmp/cmaim_aim_off");
+        true
+    }
+}
+
+#[derive(Default)]
+struct FrameProf {
+    last: Option<Instant>,
+    /// Sum and worst sample per phase for the current window (microseconds).
+    sum_us: [u64; PHASES],
+    max_us: [u64; PHASES],
+    /// Measured `thread::sleep` time, kept separate from the work phases.
+    sleep_sum_us: u64,
+    sleep_max_us: u64,
+    /// Wall time from frame start to the frame's last mark.
+    wall_sum_us: u64,
+    wall_max_us: u64,
+    frames: u32,
+}
+
+const PHASE_NAMES: [&str; PHASES] = ["setup", "input", "aim", "draw", "tail"];
+
+impl FrameProf {
+    /// Start a new frame: the first phase mark measures from here, not from
+    /// the previous frame's last mark (which would absorb the sleep).
+    fn start_frame(&mut self, t0: Instant) {
+        self.last = Some(t0);
+    }
+
+    /// Close the phase that started after the previous mark.
+    fn mark(&mut self, phase: Phase, t0: Instant) {
+        let now = Instant::now();
+        let prev = self.last.unwrap_or(t0);
+        self.last = Some(now);
+        let us = now.duration_since(prev).as_micros() as u64;
+        let idx = phase as usize;
+        if idx < PHASES {
+            self.sum_us[idx] += us;
+            self.max_us[idx] = self.max_us[idx].max(us);
+        }
+    }
+
+    /// Record the measured sleep duration for this frame.
+    fn mark_sleep(&mut self, dur: std::time::Duration) {
+        let us = dur.as_micros() as u64;
+        self.sleep_sum_us += us;
+        self.sleep_max_us = self.sleep_max_us.max(us);
+    }
+
+    /// Record the total wall time of this frame (from frame start).
+    fn mark_wall(&mut self, t0: Instant) {
+        let us = t0.elapsed().as_micros() as u64;
+        self.wall_sum_us += us;
+        self.wall_max_us = self.wall_max_us.max(us);
+    }
+
+    /// Flush and reset the window every `PERF_REPORT_FRAMES` frames.
+    fn finish_frame(&mut self) {
+        self.frames += 1;
+        if self.frames < PERF_REPORT_FRAMES {
+            return;
+        }
+        let n = self.frames as f64;
+        let mut line = format!("frame prof n={} ms avg/max:", self.frames);
+        let mut work = 0.0f64;
+        for (i, name) in PHASE_NAMES.iter().enumerate() {
+            let avg = self.sum_us[i] as f64 / n / 1000.0;
+            work += avg;
+            line.push_str(&format!(
+                " {name} {avg:.2}/{:.2}",
+                self.max_us[i] as f64 / 1000.0
+            ));
+        }
+        let wall = self.wall_sum_us as f64 / n / 1000.0;
+        line.push_str(&format!(
+            " | work {work:.2} sleep {:.2}/{:.2} wall {wall:.2}/{:.2} fps {:.1}\n",
+            self.sleep_sum_us as f64 / n / 1000.0,
+            self.sleep_max_us as f64 / 1000.0,
+            self.wall_max_us as f64 / 1000.0,
+            if wall > 0.0 { 1000.0 / wall } else { 0.0 },
+        ));
+        let _ = fs::write("/tmp/cmaim_perf.txt", line);
+        self.sum_us = [0; PHASES];
+        self.max_us = [0; PHASES];
+        self.sleep_sum_us = 0;
+        self.sleep_max_us = 0;
+        self.wall_sum_us = 0;
+        self.wall_max_us = 0;
+        self.frames = 0;
+    }
+}
+
 fn target_debug(cam: &Camera, t: &PlayerTarget) -> TargetDebug {
     let rel = t.aim.minus(cam.pos);
     TargetDebug {
@@ -208,9 +384,14 @@ fn read_target_policy() -> wallbang::TargetPolicy {
 }
 
 /// Fill preview info (best/next candidate) when the aimbot is not running.
-fn fill_aim_preview(cam: &Camera, targets: &[PlayerTarget], debug: &mut AimDebug) {
-    let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let (candidates, map) = build_candidates(targets, read_target_policy());
+fn fill_aim_preview(
+    cam: &Camera,
+    targets: &[PlayerTarget],
+    debug: &mut AimDebug,
+    ctl: &Controls,
+) {
+    let fov = ctl.fov;
+    let (candidates, map) = build_candidates(targets, ctl.policy);
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.fov = fov;
     debug.engaged = false;
@@ -1137,16 +1318,17 @@ fn aim_step(
     trigger_held: bool,
     fire_held: bool,
     silent: bool,
+    ctl: &Controls,
     debug: &mut AimDebug,
 ) -> Option<(u64, i32, i32)> {
     let local = targets.iter().find(|t| t.is_local);
     let local_ads = local.map(|t| t.ads).unwrap_or(0.0);
     let want_ads = local.map(|t| t.want_ads).unwrap_or(false);
     let canted = local.map(|t| t.want_canted_ads).unwrap_or(false);
-    let ads_min = read_f32("/tmp/cmaim_ads_min", 0.1);
+    let ads_min = ctl.ads_min;
     let ads_engaged = aim::should_engage_held(local_ads, ads_min, want_ads || trigger_held, canted);
-    let fov = read_f32("/tmp/cmaim_fov", 25.0);
-    let (candidates, cmap) = build_candidates(targets, read_target_policy());
+    let fov = ctl.fov;
+    let (candidates, cmap) = build_candidates(targets, ctl.policy);
     let ranked = aim::rank_targets(cam, &candidates, fov);
     debug.silent = silent;
     debug.trigger_held = trigger_held;
@@ -1166,8 +1348,8 @@ fn aim_step(
         clear_silent_target();
         return None;
     }
-    let smooth = read_f32("/tmp/cmaim_smooth", 0.25).clamp(0.0, 1.0);
-    let sens = read_f32("/tmp/cmaim_sens", 5.7).max(0.05);
+    let smooth = ctl.smooth;
+    let sens = ctl.sens;
     let Some(idx) =
         aim::select_target_locked(cam, &candidates, fov, *locked, aim::SWITCH_MARGIN_DEG)
     else {
@@ -1368,6 +1550,12 @@ fn main() {
     let mut target_label_key = String::new();
     let mut next_label_key = String::new();
     let mut frame: u64 = 0;
+    // Per-phase frame profiling (written to /tmp/cmaim_perf.txt every 120
+    // frames). This is how the aim/overlay cost is measured, not guessed.
+    let mut prof = FrameProf::default();
+    // Cached `/tmp/cmaim_*` control values, refreshed on CONTROL_TTL_MS
+    // instead of being re-read from the filesystem every frame.
+    let mut controls = Controls::default();
     let mut aim_lock: Option<u64> = None;
     // XP Lobby unattended play (opt-in via /tmp/cmaim_xp_lobby).
     let mut xp_autoplay = xplobby::AutoPlay::new(xplobby::Config::default());
@@ -1382,6 +1570,9 @@ fn main() {
     let wallbang_ms = Instant::now();
     let mut wallbang_last_summary_ms: u64 = 0;
     loop {
+        let frame_t0 = Instant::now();
+        prof.start_frame(frame_t0);
+        controls.refresh(frame_t0);
         if !exists("/tmp/cmaim_enabled") {
             aim_lock = None;
             unsafe {
@@ -1394,6 +1585,7 @@ fn main() {
         let mut players = read_players(&game.mem, game.player_root.as_ref());
         apply_actual_positions(&mut players);
         let envelope = read_player_envelope();
+        prof.mark(Phase::Setup, frame_t0);
         apply_player_bounds(&mut players, envelope.bounds.as_ref());
         apply_player_bones(&mut players, envelope.bones.as_ref());
         apply_player_visibility(&mut players, envelope.vis.as_ref());
@@ -1486,7 +1678,7 @@ fn main() {
         let aim_area = if menu.open {
             AimArea::parse(menu.preset_key())
         } else {
-            read_aim_area()
+            controls.aim_area
         };
         apply_aim_height(&mut players, aim_area);
 
@@ -1568,8 +1760,9 @@ fn main() {
         }
         let trigger_held = pad_trigger || mouse_trigger;
         let fire_held = pad_fire || mouse_fire || want_fire;
-        let silent = read_silent_flag(SILENT_FLAG_PATH);
-        let aim_enabled = local_alive && cam_valid && !menu.open && !exists("/tmp/cmaim_aim_off");
+        let silent = controls.silent;
+        prof.mark(Phase::Input, frame_t0);
+        let aim_enabled = local_alive && cam_valid && !menu.open && !controls.aim_off;
         let mut aim_debug = AimDebug {
             silent,
             trigger_held,
@@ -1586,12 +1779,13 @@ fn main() {
                 trigger_held,
                 fire_held,
                 silent,
+                &controls,
                 &mut aim_debug,
             );
         } else {
             aim_lock = None;
             clear_silent_target();
-            fill_aim_preview(&cam, &players, &mut aim_debug);
+            fill_aim_preview(&cam, &players, &mut aim_debug, &controls);
         }
         // Wallbang measurement: a burst at a target feeds that target's health
         // and CHAMS visibility to the shot probe. When firing stops the window
@@ -1646,6 +1840,7 @@ fn main() {
             }
         }
         let show_debug = menu::aim_debug_enabled();
+        prof.mark(Phase::Aim, frame_t0);
         let (tgt_lines, tgt_key) = target_label(&aim_debug);
         let (next_line, next_key) = next_label(&aim_debug);
         unsafe {
@@ -1727,6 +1922,7 @@ fn main() {
             }
             overlay.flush();
         }
+        prof.mark(Phase::Draw, frame_t0);
         let debug_state = exists("/tmp/cmaim_state_on");
         if debug_state && frame % 3 == 0 {
             let local = players.iter().find(|p| p.is_local);
@@ -1804,13 +2000,57 @@ fn main() {
             }
         }
         frame += 1;
-        thread::sleep(Duration::from_millis(16));
+        prof.mark(Phase::Tail, frame_t0);
+        let sleep_start = Instant::now();
+        if let Some(rem) = pace_delay(frame_t0.elapsed(), Duration::from_millis(LOOP_PERIOD_MS)) {
+            thread::sleep(rem);
+        }
+        prof.mark_sleep(sleep_start.elapsed());
+        prof.mark_wall(frame_t0);
+        prof.finish_frame();
     }
+}
+
+/// How long to sleep at the end of a frame that has already used `elapsed`
+/// of its `period` budget. Returns `None` when the frame overran the period
+/// (yield nothing and start the next frame immediately).
+///
+/// Replaces the old unconditional `sleep(16ms)`, which capped the whole loop
+/// at ~54 Hz regardless of how fast the work was.
+fn pace_delay(elapsed: Duration, period: Duration) -> Option<Duration> {
+    period.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_yields_only_the_remaining_budget() {
+        let period = Duration::from_millis(4);
+        // Work that finished in 1 ms yields the remaining 3 ms.
+        assert_eq!(pace_delay(Duration::from_millis(1), period), Some(period - Duration::from_millis(1)));
+        // A frame that already spent its budget yields nothing (never negative).
+        assert_eq!(pace_delay(Duration::from_millis(4), period), None);
+        assert_eq!(pace_delay(Duration::from_millis(25), period), None);
+        // A fast loop must never be capped at the old 54 Hz sleep(16).
+        assert!(pace_delay(Duration::from_micros(200), period).unwrap() < Duration::from_millis(4));
+    }
+
+    #[test]
+    fn controls_cache_holds_values_between_refreshes() {
+        let mut c = Controls::default();
+        // First refresh always reads.
+        assert!(c.refresh(Instant::now()));
+        // An immediate second refresh is a no-op (cache still fresh).
+        assert!(!c.refresh(Instant::now()));
+        // Past the TTL it refreshes again.
+        let later = Instant::now() + Duration::from_millis(CONTROL_TTL_MS + 1);
+        assert!(c.refresh(later));
+        // Sanity: the cached fov/sens fall back to the documented defaults
+        // when the control files are missing, and stay finite either way.
+        assert!(c.fov.is_finite() && c.sens >= 0.05);
+    }
 
     #[test]
     fn parses_camera_state_pose() {
@@ -2103,5 +2343,31 @@ mod tests {
         let p = bone_aim_point(&bones, AimArea::Head).unwrap();
         assert_eq!(p, Vec3::new(-12.5, 1.9, 7.25));
         assert!(p.x != 0.0 && p.z != 0.0);
+    }
+
+    #[test]
+    fn pace_delay_yields_only_the_unused_part_of_the_period() {
+        let period = Duration::from_millis(4);
+        // Work finished early: sleep the remainder.
+        assert_eq!(
+            pace_delay(Duration::from_millis(1), period),
+            Some(Duration::from_millis(3))
+        );
+        // Work used the whole period: no sleep (never a negative delay).
+        assert_eq!(pace_delay(Duration::from_millis(4), period), None);
+        // Work overran the period: run the next frame immediately.
+        assert_eq!(pace_delay(Duration::from_millis(9), period), None);
+        // A zero remainder must not become a zero-length sleep.
+        assert_eq!(pace_delay(Duration::from_millis(3), Duration::from_millis(3)), None);
+    }
+
+    #[test]
+    fn loop_period_is_faster_than_the_old_fixed_sleep() {
+        // Regression: the loop used to sleep a fixed 16 ms, capping aim
+        // corrections at ~54 Hz regardless of how cheap the work was.
+        const {
+            assert!(LOOP_PERIOD_MS <= 4);
+            assert!(CONTROL_TTL_MS >= LOOP_PERIOD_MS * 10);
+        };
     }
 }
